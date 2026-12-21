@@ -1,0 +1,490 @@
+#!/usr/bin/env python3
+"""
+Map how a workbook fits together, for someone who has never seen it.
+
+Usage:
+    python map_workbook.py <workbook.xlsx> <out_dir> [--no-checks]
+
+Writes, in <out_dir>:
+    map.md     human-readable map: tabs, flow, inputs, switches, outputs, risks
+    map.json   the same facts, structured (apply.py can turn it into a Model map tab)
+    flow.mmd   Mermaid flowchart of how data moves between tabs
+
+Read-only: the workbook is never changed.
+
+--no-checks skips the formula-quality checks (buried numbers, inconsistent
+formulas) borrowed from analyse.py. Use it for very large workbooks if the
+full run is slow.
+"""
+import json
+import os
+import re
+import sys
+from collections import Counter, defaultdict
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import palette as P  # noqa: E402
+from workbook_graph import (BLIND, ERRORS, LOOKUPS, VOLATILE, Workbook, a1, box_a1,  # noqa: E402
+                            formula_text, is_number, qs)
+
+MAX_LIST = 25
+RESULT_WORDS = re.compile(r"total|net|profit|ebitda|ebit|margin|cash|npv|irr|balance|closing|"
+                          r"revenue|income|surplus|deficit|result|summary|payback|value|dscr|return",
+                          re.I)
+
+
+# ---- per-tab profile -----------------------------------------------------------
+def profile_tab(W, name):
+    ws = W.wb[name]
+    cells = W.cells[name]
+    n_formula = n_input = n_text = 0
+    for (r, c), cell in cells.items():
+        v = cell.value
+        if formula_text(v):
+            n_formula += 1
+        elif is_number(v) or cell.is_date:
+            n_input += 1
+        elif isinstance(v, str):
+            n_text += 1
+    # title: first text in the top-left area
+    title = ""
+    for (r, c) in sorted(cells):
+        v = cells[(r, c)].value
+        if r <= 4 and isinstance(v, str) and not formula_text(v):
+            title = v.strip()
+            break
+    # row labels: leftmost text cell per row, first few dozen rows that carry numbers
+    labels, seen = [], set()
+    by_row = defaultdict(list)
+    for (r, c) in cells:
+        by_row[r].append(c)
+    for r in sorted(by_row):
+        cols = sorted(by_row[r])
+        first = cells[(r, cols[0])].value
+        has_num = any(formula_text(cells[(r, c)].value) or is_number(cells[(r, c)].value) for c in cols)
+        if isinstance(first, str) and not formula_text(first) and has_num and first.strip() not in seen:
+            seen.add(first.strip())
+            labels.append(first.strip())
+        if len(labels) >= 30:
+            break
+    # header row: first row in the top 15 with 3+ text / year / date cells
+    header = []
+    for r in sorted(by_row)[:15]:
+        row = [cells[(r, c)] for c in sorted(by_row[r])]
+        hd = [x for x in row if (isinstance(x.value, str) and not formula_text(x.value)) or x.is_date
+              or (isinstance(x.value, int) and 1990 <= x.value <= 2100)
+              or (formula_text(x.value) and W.date_formula(name, x.row, x.column))]
+        if len(hd) >= 3:
+            def show(x):
+                v = W.date_value(name, x.row, x.column) if formula_text(x.value) else x.value
+                return v.strftime("%b %Y") if hasattr(v, "strftime") else str(v)
+            vals = [show(x) for x in hd]
+            header = vals[:6] + (["...", vals[-1]] if len(vals) > 7 else vals[6:7])
+            break
+    # cached errors
+    errors = []
+    if W.vals is not None:
+        for (r, c) in cells:
+            v = W.value(name, r, c)
+            if isinstance(v, str) and v in ERRORS:
+                errors.append((a1(r, c), v))
+    funcs = Counter()
+    long_f = []
+    for (sh, r, c), f in W.formulas.items():
+        if sh != name:
+            continue
+        for fn in W.funcs[(sh, r, c)]:
+            funcs[fn] += 1
+        if len(f) > 250:
+            long_f.append((a1(r, c), len(f)))
+    validations = []
+    for dv in ws.data_validations.dataValidation:
+        if dv.type == "list":
+            validations.append({"cells": str(dv.sqref), "source": dv.formula1})
+    return {
+        "name": name, "state": ws.sheet_state, "used_range": ws.dimensions,
+        "title": title, "header": header, "row_labels": labels,
+        "formulas": n_formula, "inputs": n_input, "text": n_text,
+        "merged": len(ws.merged_cells.ranges), "conditional_formats": len(ws.conditional_formatting),
+        "errors": errors, "volatile": {k: v for k, v in funcs.items() if k in VOLATILE},
+        "lookups": {k: v for k, v in funcs.items() if k in LOOKUPS},
+        "long_formulas": sorted(long_f, key=lambda x: -x[1])[:5],
+        "dropdowns": validations,
+    }
+
+
+# ---- tab flow --------------------------------------------------------------------
+def scc(nodes, edges):
+    """Tarjan: list of strongly connected components."""
+    adj = defaultdict(list)
+    for (a, b) in edges:
+        adj[a].append(b)
+    index, low, stack, on, out, i = {}, {}, [], set(), [], [0]
+
+    def visit(v):
+        index[v] = low[v] = i[0]
+        i[0] += 1
+        stack.append(v)
+        on.add(v)
+        for w in adj[v]:
+            if w not in index:
+                visit(w)
+                low[v] = min(low[v], low[w])
+            elif w in on:
+                low[v] = min(low[v], index[w])
+        if low[v] == index[v]:
+            comp = []
+            while True:
+                w = stack.pop()
+                on.discard(w)
+                comp.append(w)
+                if w == v:
+                    break
+            out.append(comp)
+
+    sys.setrecursionlimit(10000)
+    for n in nodes:
+        if n not in index:
+            visit(n)
+    return out
+
+
+def flow(W, tabs):
+    edges = W.tab_edges()
+    names = W.sheets
+    comps = scc(names, edges)
+    comp_of = {n: i for i, comp in enumerate(comps) for n in comp}
+    cedges = {(comp_of[a], comp_of[b]) for (a, b) in edges if comp_of[a] != comp_of[b]}
+    # longest-path layer on the condensed graph
+    layer = {}
+
+    def lay(ci):
+        if ci in layer:
+            return layer[ci]
+        preds = [a for (a, b) in cedges if b == ci]
+        layer[ci] = 0 if not preds else 1 + max(lay(p) for p in preds)
+        return layer[ci]
+
+    for ci in range(len(comps)):
+        lay(ci)
+    indeg, outdeg = Counter(), Counter()
+    for (a, b) in edges:
+        outdeg[a] += 1
+        indeg[b] += 1
+    roles = {}
+    for n in names:
+        t = tabs[n]
+        mostly_inputs = t["inputs"] > t["formulas"]
+        if not indeg[n] and not outdeg[n]:
+            roles[n] = "standalone"
+        elif not indeg[n]:
+            roles[n] = "input" if mostly_inputs or not t["formulas"] else "source calculation"
+        elif not outdeg[n]:
+            roles[n] = "output"
+        else:
+            roles[n] = "calculation"
+    loops = [sorted(c) for c in comps if len(c) > 1]
+    return edges, {n: layer[comp_of[n]] for n in names}, roles, loops
+
+
+def mermaid(W, edges, layers, roles, tabs):
+    ids = {n: f"T{i}" for i, n in enumerate(W.sheets)}
+    colour = {"input": P.TAB["input"], "source calculation": P.TAB["calculation"],
+              "calculation": P.TAB["calculation"], "output": P.TAB["output"], "standalone": "FFFFFF"}
+    lines = ["flowchart LR"]
+    for n in sorted(W.sheets, key=lambda x: (layers[x], W.sheets.index(x))):
+        lab = n.replace('"', "'")
+        if tabs[n]["state"] != "visible":
+            lab += " (hidden)"
+        lines.append(f'    {ids[n]}["{lab}"]')
+    for (a, b), k in sorted(edges.items(), key=lambda x: -x[1]):
+        lines.append(f"    {ids[a]} -->|{k}| {ids[b]}")
+    ext = sorted({x.external for refs in W.refs.values() for x in refs if x.external})
+    for i, e in enumerate(ext):
+        lines.append(f'    X{i}[("External: {os.path.basename(e)}")]')
+        users = sorted({k[0] for k, refs in W.refs.items() if any(x.external == e for x in refs)})
+        for u in users:
+            lines.append(f"    X{i} -.-> {ids[u]}")
+    for role, hexcode in colour.items():
+        cls = role.replace(" ", "_")
+        lines.append(f"    classDef {cls} fill:#{hexcode},stroke:#595959,color:#000")
+    for n in W.sheets:
+        lines.append(f"    class {ids[n]} {roles[n].replace(' ', '_')}")
+    for n in W.sheets:
+        if tabs[n]["state"] != "visible":
+            lines.append(f"    style {ids[n]} stroke-dasharray: 5 5")
+    return "\n".join(lines)
+
+
+# ---- inputs, switches, outputs -----------------------------------------------------
+def fmt(v):
+    if v is None:
+        return ""
+    if isinstance(v, bool):
+        return str(v)
+    if isinstance(v, float):
+        if abs(v) < 1 and v != 0:
+            return f"{v:.4g}"
+        return f"{v:,.2f}".rstrip("0").rstrip(".")
+    if isinstance(v, int):
+        return f"{v:,}"
+    if hasattr(v, "strftime"):
+        return v.strftime("%d %b %Y")
+    s = str(v)
+    return s if len(s) <= 40 else s[:37] + "..."
+
+
+def key_inputs(W, dep, from_tabs):
+    out = []
+    for sh in W.sheets:
+        for (r, c), cell in W.cells[sh].items():
+            v = cell.value
+            if formula_text(v) or not (is_number(v) or cell.is_date or isinstance(v, (str, bool))):
+                continue
+            k = dep.get((sh, r, c), 0)
+            if not k:
+                continue
+            direct = (sh, r, c) in W.single_refd
+            if isinstance(v, str) and not direct:   # text in a lookup table is data, not a driver
+                continue
+            out.append({"cell": f"{qs(sh)}!{a1(r, c)}", "label": W.label(sh, r, c), "value": fmt(v),
+                        "raw": v if is_number(v) else None,
+                        "used_by": k, "other_tabs": sorted(from_tabs.get((sh, r, c), [])), "direct": direct})
+    out.sort(key=lambda d: (not d["direct"], -len(d["other_tabs"]), -d["used_by"]))
+    return out
+
+
+def switches(W, tabs, dep):
+    out = []
+    for sh in W.sheets:
+        for dv in tabs[sh]["dropdowns"]:
+            for rng in dv["cells"].split():
+                first = rng.split(":")[0]
+                m = re.match(r"([A-Z]+)(\d+)", first)
+                if not m:
+                    continue
+                from openpyxl.utils import column_index_from_string
+                r, c = int(m.group(2)), column_index_from_string(m.group(1))
+                out.append({"cells": f"{qs(sh)}!{rng}", "label": W.label(sh, r, c),
+                            "current": fmt(W.raw(sh, r, c)), "options": dv["source"],
+                            "used_by": dep.get((sh, r, c), 0)})
+    # CHOOSE / scenario-style selectors without a dropdown
+    sel = Counter()
+    for k, refs in W.refs.items():
+        if "CHOOSE" in W.funcs[k] or ("INDEX" in W.funcs[k] and "MATCH" not in W.funcs[k]):
+            f = W.formulas[k]
+            m = re.search(r"(?:CHOOSE|INDEX)\(\s*([^,()]+)", f, re.I)
+            if m and refs:
+                sel[(k[0], m.group(1))] += 1
+    known = {s["cells"] for s in out}
+    for (sh, arg), n in sel.most_common(10):
+        if n >= 3 and not any(arg.replace("$", "") in c for c in known):
+            out.append({"cells": f"{qs(sh)}: {arg}", "label": "selector used in CHOOSE/INDEX",
+                        "current": "", "options": "", "used_by": n})
+    return out
+
+
+def key_outputs(W, roles, dep, from_tabs):
+    picked = []
+    for (sh, r, c), tabs_ in from_tabs.items():
+        if (sh, r, c) in W.formulas:
+            picked.append({"cell": f"{qs(sh)}!{a1(r, c)}", "label": W.label(sh, r, c),
+                           "value": fmt(W.value(sh, r, c)), "read_by": sorted(tabs_),
+                           "raw": W.value(sh, r, c) if is_number(W.value(sh, r, c)) else None})
+    picked.sort(key=lambda d: (-len(d["read_by"]), d["cell"]))
+    # end results: formulas on output (sink) tabs that no other tab reads; one line per row
+    ends = []
+    for sh in W.sheets:
+        if roles[sh] not in ("output", "standalone"):
+            continue
+        rows = defaultdict(list)
+        for (s, r, c) in W.formulas:
+            if s == sh and not from_tabs.get((s, r, c)):
+                rows[r].append(c)
+        for r in sorted(rows):
+            cols = sorted(rows[r])
+            lab = W.row_label(sh, r, cols[0])
+            last = W.value(sh, r, cols[-1])
+            ends.append({"tab": sh, "row": r, "cells": f"{qs(sh)}!{box_a1((r, cols[0], r, cols[-1]))}",
+                         "label": lab, "last_value": fmt(last), "raw": last if is_number(last) else None,
+                         "headline": bool(RESULT_WORDS.search(lab or ""))})
+    ends.sort(key=lambda d: (not d["headline"], W.sheets.index(d["tab"]), d["row"]))
+    return picked, ends
+
+
+# ---- risks ---------------------------------------------------------------------------
+def risks(W, tabs, loops, checks):
+    out = []
+    ext = Counter(x.external for refs in W.refs.values() for x in refs if x.external)
+    if ext:
+        out.append(("External links", "; ".join(f"{os.path.basename(k)} ({v} formulas)" for k, v in ext.items())
+                    + ". Values come from other files and may be stale or broken if those files move."))
+    hidden = [f"{n} ({tabs[n]['state']})" for n in W.sheets if tabs[n]["state"] != "visible"]
+    if hidden:
+        out.append(("Hidden tabs", ", ".join(hidden) + ". Unhide to see everything the model uses."))
+    errs = {n: tabs[n]["errors"] for n in W.sheets if tabs[n]["errors"]}
+    if errs:
+        out.append(("Error values showing", "; ".join(
+            f"{n}: {len(e)} cells, e.g. {e[0][0]} {e[0][1]}" for n, e in errs.items())))
+    blind = {n: {k: v for k, v in tabs[n]["volatile"].items() if k in BLIND} for n in W.sheets}
+    blind = {n: v for n, v in blind.items() if v}
+    if blind:
+        out.append(("INDIRECT / OFFSET", "; ".join(f"{n}: " + ", ".join(f"{k} x{v}" for k, v in d.items())
+                                                   for n, d in blind.items())
+                    + ". These build references on the fly, so the map and trace can't see what they point at."))
+    if loops:
+        out.append(("Two-way tab links", "; ".join(" <-> ".join(l) for l in loops)
+                    + ". These tabs feed each other, which makes the order of calculation harder to follow."))
+    if W.iterative_calc:
+        out.append(("Iterative calculation is ON", "The workbook allows circular references. "
+                    "Check whether any circularity is deliberate (e.g. interest on average cash) or a mistake."))
+    if W.calc_mode != "auto":
+        out.append(("Calculation mode", f"Set to {W.calc_mode}. Press F9 before trusting any figure."))
+    if W.has_vba:
+        out.append(("Macros", "The file contains VBA. Some behaviour may be driven by code, not formulas."))
+    bad_names = [n for n, t in W.name_text.items() if "#REF!" in (t or "")]
+    if bad_names:
+        out.append(("Broken named ranges", ", ".join(bad_names[:10])))
+    unused = [n for n in W.name_text if W.name_used[n.split("!")[-1].lower()] == 0]
+    if unused:
+        out.append(("Unused named ranges", f"{len(unused)}, e.g. " + ", ".join(unused[:6])))
+    longs = [(n, c, l) for n in W.sheets for c, l in tabs[n]["long_formulas"]]
+    if longs:
+        longs.sort(key=lambda x: -x[2])
+        out.append(("Very long formulas", ", ".join(f"{qs(n)}!{c} ({l} chars)" for n, c, l in longs[:5])))
+    if checks:
+        b = {n: v["buried"] for n, v in checks.items() if v["buried"]}
+        i = {n: v["inconsistent"] for n, v in checks.items() if v["inconsistent"]}
+        if i:
+            out.append(("Formulas out of step with their neighbours", "; ".join(f"{n}: {v}" for n, v in i.items())
+                        + ". Run the repaint to see them highlighted in dark red."))
+        if b:
+            out.append(("Numbers typed inside formulas", "; ".join(f"{n}: {v}" for n, v in b.items())
+                        + ". Assumptions hidden in formulas are easy to miss when inputs change."))
+    return out
+
+
+def run_checks(path):
+    try:
+        import analyse
+        res = analyse.analyse(path)
+    except Exception as e:  # never let the checks stop the map
+        return {"_error": str(e)}
+    out = {}
+    for n, s in res["sheets"].items():
+        cats = Counter(d["cat"] for d in s["cells"].values())
+        out[n] = {"buried": cats.get("buried", 0), "inconsistent": cats.get("inconsistent", 0),
+                  "examples": [f"{c}: {d.get('f', '')}" for c, d in s["cells"].items()
+                               if d["cat"] in ("inconsistent", "buried")][:3]}
+    return out
+
+
+# ---- report ------------------------------------------------------------------------------
+def build(path, do_checks=True):
+    W = Workbook(path)
+    tabs = {n: profile_tab(W, n) for n in W.sheets}
+    edges, layers, roles, loops = flow(W, tabs)
+    dep, from_tabs = W.dependents_count()
+    inputs = key_inputs(W, dep, from_tabs)
+    sw = switches(W, tabs, dep)
+    picked, ends = key_outputs(W, roles, dep, from_tabs)
+    checks = run_checks(path) if do_checks else {}
+    if "_error" in checks:
+        checks_err, checks = checks["_error"], {}
+    else:
+        checks_err = None
+    rk = risks(W, tabs, loops, checks)
+    names = [{"name": n, "refers_to": t, "uses": W.name_used[n.split("!")[-1].lower()]}
+             for n, t in W.name_text.items()]
+    return {
+        "file": os.path.basename(path),
+        "summary": {"tabs": len(W.sheets), "hidden_tabs": sum(1 for t in tabs.values() if t["state"] != "visible"),
+                    "formulas": len(W.formulas), "inputs": sum(t["inputs"] for t in tabs.values()),
+                    "named_ranges": len(W.name_text), "pivot_tables": W.pivot_count, "charts": W.chart_count,
+                    "excel_tables": W.table_count, "macros": W.has_vba, "iterative_calc": W.iterative_calc,
+                    "has_cached_values": W.vals is not None},
+        "tabs": [dict(tabs[n], role=roles[n], layer=layers[n],
+                      reads_from=sorted({a for (a, b) in edges if b == n}),
+                      feeds=sorted({b for (a, b) in edges if a == n})) for n in W.sheets],
+        "edges": [{"from": a, "to": b, "formulas": k} for (a, b), k in edges.most_common()],
+        "loops": loops, "key_inputs": inputs[:60], "switches": sw,
+        "outputs_picked_up": picked[:60], "end_results": ends[:80],
+        "named_ranges": names, "risks": [{"what": a, "detail": b} for a, b in rk],
+        "checks": checks, "checks_error": checks_err,
+        "mermaid": mermaid(W, edges, layers, roles, tabs),
+    }
+
+
+def md(m):
+    s = m["summary"]
+    L = [f"# Workbook map: {m['file']}", ""]
+    L.append(f"{s['tabs']} tabs ({s['hidden_tabs']} hidden), {s['formulas']:,} formulas, "
+             f"{s['inputs']:,} typed numbers/dates, {s['named_ranges']} named ranges, "
+             f"{s['pivot_tables']} pivot tables, {s['charts']} charts, {s['excel_tables']} Excel tables. "
+             f"Macros: {'yes' if s['macros'] else 'no'}.")
+    if not s["has_cached_values"]:
+        L.append("No cached values available, so values below may be blank.")
+    L += ["", "## Tabs in flow order", "",
+          "| Step | Tab | Role (inferred) | Title / what it looks like | Reads from | Feeds | Formulas | Inputs |",
+          "|---|---|---|---|---|---|---|---|"]
+    for t in sorted(m["tabs"], key=lambda t: (t["layer"], [x["name"] for x in m["tabs"]].index(t["name"]))):
+        hid = " (hidden)" if t["state"] != "visible" else ""
+        desc = t["title"] or ""
+        if t["header"]:
+            desc += f" | columns: {', '.join(t['header'])}"
+        L.append(f"| {t['layer'] + 1} | {t['name']}{hid} | {t['role']} | {desc} | "
+                 f"{', '.join(t['reads_from']) or '-'} | {', '.join(t['feeds']) or '-'} | "
+                 f"{t['formulas']:,} | {t['inputs']:,} |")
+    L += ["", "## Row labels by tab (what each tab is about)", ""]
+    for t in m["tabs"]:
+        if t["row_labels"]:
+            L.append(f"- **{t['name']}**: " + "; ".join(t["row_labels"][:20]))
+    L += ["", "## Flow diagram (Mermaid)", "", "```mermaid", m["mermaid"], "```", ""]
+    L += ["## Key inputs (typed values that drive formulas, most widely used first)", "",
+          "| Cell | Label | Value | Formulas using it | Other tabs using it |", "|---|---|---|---|---|"]
+    for d in m["key_inputs"][:MAX_LIST]:
+        L.append(f"| {d['cell']} | {d['label']} | {d['value']} | {d['used_by']} | {', '.join(d['other_tabs']) or '-'} |")
+    if m["switches"]:
+        L += ["", "## Switches and dropdowns (scenario selectors)", "",
+              "| Cells | Label | Current | Options | Formulas using it |", "|---|---|---|---|---|"]
+        for d in m["switches"]:
+            L.append(f"| {d['cells']} | {d['label']} | {d['current']} | {d['options']} | {d['used_by']} |")
+    L += ["", "## Results handed between tabs (outputs picked up elsewhere)", "",
+          "| Cell | Label | Value | Read by |", "|---|---|---|---|"]
+    for d in m["outputs_picked_up"][:MAX_LIST]:
+        L.append(f"| {d['cell']} | {d['label']} | {d['value']} | {', '.join(d['read_by'])} |")
+    L += ["", "## End results (formulas on the final tabs, one line per row)", "",
+          "| Cells | Label | Last value | Looks like a headline |", "|---|---|---|---|"]
+    for d in m["end_results"][:40]:
+        L.append(f"| {d['cells']} | {d['label']} | {d['last_value']} | {'yes' if d['headline'] else ''} |")
+    if m["named_ranges"]:
+        L += ["", "## Named ranges", "", "| Name | Refers to | Times used |", "|---|---|---|"]
+        for d in m["named_ranges"][:40]:
+            L.append(f"| {d['name']} | {d['refers_to']} | {d['uses']} |")
+    L += ["", "## Things to watch", ""]
+    for r in m["risks"] or [{"what": "Nothing obvious", "detail": "No structural red flags found."}]:
+        L.append(f"- **{r['what']}**: {r['detail']}")
+    if m["checks_error"]:
+        L.append(f"- Formula checks could not run: {m['checks_error']}")
+    L += ["", "_Roles, labels and headline results are inferred automatically. Check them against the workbook._"]
+    return "\n".join(L)
+
+
+if __name__ == "__main__":
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    if len(args) != 2:
+        sys.exit(__doc__)
+    src, out_dir = args
+    os.makedirs(out_dir, exist_ok=True)
+    m = build(src, do_checks="--no-checks" not in sys.argv)
+    with open(os.path.join(out_dir, "map.json"), "w") as fh:
+        json.dump(m, fh, indent=1, default=str)
+    with open(os.path.join(out_dir, "map.md"), "w") as fh:
+        fh.write(md(m))
+    with open(os.path.join(out_dir, "flow.mmd"), "w") as fh:
+        fh.write(m["mermaid"])
+    print(f"Mapped {m['summary']['tabs']} tabs, {m['summary']['formulas']:,} formulas -> {out_dir}/map.md")
+    for t in sorted(m["tabs"], key=lambda t: t["layer"]):
+        print(f"  step {t['layer'] + 1}: {t['name']!r:32} {t['role']:18} reads {t['reads_from']}")
+    print(f"  {len(m['risks'])} things to watch")
