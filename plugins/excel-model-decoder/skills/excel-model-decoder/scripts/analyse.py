@@ -29,7 +29,7 @@ from difflib import SequenceMatcher
 
 import openpyxl
 from openpyxl.formula.tokenizer import Tokenizer
-from openpyxl.utils import column_index_from_string, get_column_letter
+from openpyxl.utils import column_index_from_string, get_column_letter, range_boundaries
 from openpyxl.worksheet.formula import ArrayFormula, DataTableFormula
 
 LOOKUP_FUNCS = {"VLOOKUP", "HLOOKUP", "XLOOKUP", "LOOKUP", "INDEX", "INDIRECT",
@@ -291,6 +291,7 @@ def analyse(path):
     result = {"source": path, "sheets": {}, "sheet_order": wb.sheetnames}
     refs_single = defaultdict(Counter)      # (sheet) -> Counter(coord) from OTHER sheets
     ref_boxes = defaultdict(list)           # sheet -> boxes referenced anywhere
+    direct_refs = defaultdict(set)          # sheet -> single cells any formula points at
     per_sheet = {}
 
     for ws in wb.worksheets:
@@ -334,6 +335,8 @@ def analyse(path):
                         continue
                     target = sh or name
                     ref_boxes[target].append(ref_box(m.group("ref")))
+                    if ":" not in m.group("ref"):
+                        direct_refs[target].add(m.group("ref").replace("$", ""))
                     if sh and sh != name and ":" not in m.group("ref"):
                         refs_single[target][m.group("ref").replace("$", "")] += 1
         per_sheet[name] = (ws, cells, info, norms, sigs, kinds)
@@ -385,11 +388,23 @@ def analyse(path):
                 d = info.setdefault((r, c), {"f": str(cell.value), "shape": f"value@{c}"})
                 d["cat"], d["why"] = "inconsistent", reason
 
+        # typed text that formulas point at directly, or that sits behind a dropdown,
+        # is a driver (e.g. a scenario switch), not a label
+        dropdown = set()
+        for dv in ws.data_validations.dataValidation:
+            for rng in str(dv.sqref).split():
+                c1, r1, c2, r2 = range_boundaries(rng)
+                dropdown |= {(rr, cc) for rr in range(r1, r2 + 1) for cc in range(c1, c2 + 1)}
+
         # constants pass
         for (r, c), cell in cells.items():
             if (r, c) in info:
                 continue
             v = cell.value
+            if isinstance(v, str) and ((r, c) in dropdown or
+                                       f"{get_column_letter(c)}{r}" in direct_refs.get(name, ())):
+                info[(r, c)] = {"cat": "hardcoded", "via": "driver"}
+                continue
             row_cells = [cells[(r, x)] for x in by_row[r]]
             row_num = [x for x in row_cells if formula_text(x.value) or
                        (isinstance(x.value, (int, float)) and not isinstance(x.value, bool)) or x.is_date]
@@ -416,7 +431,13 @@ def analyse(path):
                 hi += 1
             num_cols = [x.column for x in row_num if lo <= x.column <= hi]
             if num_cols and c > max(num_cols):
-                info[(r, c)] = {"cat": "note"}
+                # a column header at the end of a header row (e.g. "Total") has
+                # numbers or formulas beneath it; otherwise it is a note
+                below = [cells.get((r + k, c)) for k in (1, 2, 3)]
+                numeric_below = any(b is not None and (formula_text(b.value) or b.is_date or
+                                    (isinstance(b.value, (int, float)) and not isinstance(b.value, bool)))
+                                    for b in below)
+                info[(r, c)] = {"cat": "header" if numeric_below and len(text) <= 40 else "note"}
                 continue
             if num_cols and c < min(num_cols):
                 info[(r, c)] = {"cat": "header", "via": "rowlabel"}

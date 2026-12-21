@@ -47,6 +47,7 @@ N = "{%s}" % NS
 
 # ---- the conventions -------------------------------------------------------
 FILL, DASHED, TAB, BORDER_COLOUR = _P.FILL, _P.DASHED, _P.TAB, _P.BORDER_COLOUR
+RULE_COLOUR = "D9D9D9"   # thin line under table rows on the Model map
 FONT_MODE = {
     "header": "whitebold", "buried": "white", "inconsistent": "white",
     "hardcoded": "black", "formula": "black", "link": "black", "output": "black",
@@ -94,7 +95,7 @@ class Styles:
         new = etree.Element(N + "font")
         colour = "FFFFFFFF" if mode in ("white", "whitebold") else "FF000000"
         parts["color"] = etree.Element(N + "color", rgb=colour)
-        if mode == "whitebold":
+        if mode in ("whitebold", "blackbold"):
             parts["b"] = etree.Element(N + "b")
         for name in FONT_ORDER:
             if name in parts:
@@ -155,12 +156,13 @@ class Styles:
         self.xf_cache[key] = self._add(self.xfs, new)
         return self.xf_cache[key]
 
-    def aligned(self, xf_id, horizontal):
+    def aligned(self, xf_id, horizontal, indent=None):
         """Copy of an xf with horizontal alignment set (None = leave as is) and vertical centre.
 
-        Wrap text, indent and rotation already on the cell are kept.
+        Wrap text, indent and rotation already on the cell are kept. indent (in
+        characters) pads the cell from the side it is aligned to.
         """
-        key = ("align", xf_id, horizontal)
+        key = ("align", xf_id, horizontal, indent)
         if key in self.xf_cache:
             return self.xf_cache[key]
         new = copy.deepcopy(self.xfs[xf_id])
@@ -178,12 +180,67 @@ class Styles:
             al.set("horizontal", horizontal)
         for k, v in keep.items():
             al.set(k, v)
+        if indent:
+            al.set("indent", str(indent))
         prot = new.find(N + "protection")
         if prot is not None:
             prot.addprevious(al)
         else:
             new.append(al)
         new.set("applyAlignment", "1")
+        self.xf_cache[key] = self._add(self.xfs, new)
+        return self.xf_cache[key]
+
+    def numfmt(self, xf_id, code):
+        """Copy of an xf with a number format applied (custom formats are added once)."""
+        if not code or code == "General":
+            return xf_id
+        key = ("numfmt", xf_id, code)
+        if key in self.xf_cache:
+            return self.xf_cache[key]
+        root = self.tree.getroot()
+        nfs = root.find(N + "numFmts")
+        if nfs is None:
+            nfs = etree.Element(N + "numFmts", count="0")
+            root.insert(0, nfs)
+        fid = next((int(f.get("numFmtId")) for f in nfs if f.get("formatCode") == code), None)
+        if fid is None:
+            fid = max([163] + [int(f.get("numFmtId")) for f in nfs]) + 1
+            etree.SubElement(nfs, N + "numFmt", numFmtId=str(fid), formatCode=code)
+            nfs.set("count", str(len(nfs)))
+        new = copy.deepcopy(self.xfs[xf_id])
+        new.set("numFmtId", str(fid))
+        new.set("applyNumberFormat", "1")
+        self.xf_cache[key] = self._add(self.xfs, new)
+        return self.xf_cache[key]
+
+    def bold(self, xf_id):
+        """Copy of an xf in bold black text (section titles on control tabs)."""
+        key = ("bold", xf_id)
+        if key in self.xf_cache:
+            return self.xf_cache[key]
+        new = copy.deepcopy(self.xfs[xf_id])
+        new.set("fontId", str(self.font(int(new.get("fontId", "0")), "blackbold")))
+        new.set("applyFont", "1")
+        self.xf_cache[key] = self._add(self.xfs, new)
+        return self.xf_cache[key]
+
+    def underline(self, xf_id):
+        """Copy of an xf with a thin light grey line underneath (table rows on control tabs)."""
+        key = ("rule", xf_id)
+        if key in self.xf_cache:
+            return self.xf_cache[key]
+        if "rule" not in self.border_cache:
+            b = etree.Element(N + "border")
+            for side in ("left", "right", "top"):
+                etree.SubElement(b, N + side)
+            bt = etree.SubElement(b, N + "bottom", style="thin")
+            etree.SubElement(bt, N + "color", rgb="FF" + RULE_COLOUR)
+            etree.SubElement(b, N + "diagonal")
+            self.border_cache["rule"] = self._add(self.borders, b)
+        new = copy.deepcopy(self.xfs[xf_id])
+        new.set("borderId", str(self.border_cache["rule"]))
+        new.set("applyBorder", "1")
         self.xf_cache[key] = self._add(self.xfs, new)
         return self.xf_cache[key]
 
@@ -417,21 +474,29 @@ def write_log_sheet(root, rows, styles):
     return write_rows_sheet(root, rows, styles, "Change log", [2.5, 48, 34, 60, 50])
 
 
-def write_rows_sheet(root, rows, styles, title, widths, position=None, first=False):
-    """A black control tab built from rows of (value, category_or_None), starting in B2."""
+def write_rows_sheet(root, rows, styles, title, widths, position=None, first=False, table_width=None):
+    """A black control tab built from rows of cells, starting in B2.
+
+    Each cell is (value, style) or (value, style, number_format). style is None
+    (plain), "header" (navy bar), "title" (bold section title) or a category.
+    With table_width set, header rows are extended to that many columns so every
+    bar is the same width, and table rows get a thin line underneath.
+    """
     base = 0
     sid = {k: styles.xf(base, k) for k in FILL if k != "blank"}
     plain = styles.xf(base, "note")
+    sid["title"] = styles.bold(plain)
     ws = etree.Element(N + "worksheet", nsmap={None: NS, "r": RNS})
     pr = etree.SubElement(ws, N + "sheetPr")
     etree.SubElement(pr, N + "tabColor", rgb="FF" + TAB["control"])
+    etree.SubElement(pr, N + "pageSetUpPr", fitToPage="1")
     svs = etree.SubElement(ws, N + "sheetViews")
     sv = etree.SubElement(svs, N + "sheetView", showGridLines="0", workbookViewId="0")
     if first:
         sv.set("tabSelected", "1")
     etree.SubElement(ws, N + "sheetFormatPr", defaultRowHeight="15")
     cols = etree.SubElement(ws, N + "cols")
-    # column A stays empty and narrow: the log starts in B2 like every other tab
+    # column A stays empty and narrow: the tab starts in B2 like every other tab
     for i, w in enumerate(widths, start=1):
         etree.SubElement(cols, N + "col", min=str(i), max=str(i), width=str(w), customWidth="1")
     sd = etree.SubElement(ws, N + "sheetData")
@@ -439,18 +504,46 @@ def write_rows_sheet(root, rows, styles, title, widths, position=None, first=Fal
     def is_num(v):
         return isinstance(v, (int, float)) and not isinstance(v, bool)
 
-    for ri, row in enumerate(rows, start=2):
-        r = etree.SubElement(sd, N + "row", r=str(ri))
-        nxt = rows[ri - 1] if ri - 1 < len(rows) else []
-        for ci, (val, cat) in enumerate(row, start=2):
-            ref = f"{get_column_letter(ci)}{ri}"
+    def is_header_row(row):
+        return bool(row) and all(len(x) > 1 and x[1] == "header" for x in row)
+
+    def header_align(ri, ci):
+        """A column header sits right if the column below it holds numbers, else left."""
+        for row in rows[ri + 1:]:
+            if not row or is_header_row(row):
+                break
+            if ci < len(row) and is_num(row[ci][0]):
+                return "right"
+        return "left"
+
+    for ri, row in enumerate(rows):
+        r = etree.SubElement(sd, N + "row", r=str(ri + 2))
+        header = is_header_row(row)
+        table_row = table_width and not header and len(row) >= 2
+        cells = list(row)
+        if table_width and (header or table_row):
+            pad = ("", "header") if header else ("", None)
+            cells += [pad] * (table_width - len(cells))
+        for ci, cell in enumerate(cells):
+            val, cat = cell[0], cell[1]
+            nf = cell[2] if len(cell) > 2 else None
+            ref = f"{get_column_letter(ci + 2)}{ri + 2}"
             if cat == "header":
-                below = nxt[ci - 2][0] if ci - 2 < len(nxt) else None
-                h = "right" if is_num(below) else "left"   # column header follows its data
+                h = header_align(ri, ci) if ci < len(row) else "left"
             else:
                 h = "right" if is_num(val) else "left"
-            s = str(styles.aligned(sid[cat] if cat else plain, h))
-            if isinstance(val, (int, float)):
+            xf = sid[cat] if cat else plain
+            if is_num(val):
+                xf = styles.numfmt(xf, nf)
+            if table_row:
+                xf = styles.underline(xf)
+            # pad left-aligned text after the first column, so it never runs
+            # straight on from a right-aligned number in the column before
+            pad = 1 if table_width and ci > 0 and h == "left" else None
+            s = str(styles.aligned(xf, h, indent=pad))
+            if val == "":
+                etree.SubElement(r, N + "c", r=ref, s=s)
+            elif is_num(val):
                 c = etree.SubElement(r, N + "c", r=ref, s=s)
                 etree.SubElement(c, N + "v").text = str(val)
             else:
@@ -459,8 +552,9 @@ def write_rows_sheet(root, rows, styles, title, widths, position=None, first=Fal
                 t = etree.SubElement(is_, N + "t")
                 t.text = str(val)
                 t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
-    etree.SubElement(ws, N + "pageMargins", left="0.7", right="0.7", top="0.75",
-                     bottom="0.75", header="0.3", footer="0.3")
+    etree.SubElement(ws, N + "pageMargins", left="0.5", right="0.5", top="0.6",
+                     bottom="0.6", header="0.3", footer="0.3")
+    etree.SubElement(ws, N + "pageSetup", orientation="landscape", fitToWidth="1", fitToHeight="0")
 
     return register_sheet(root, ws, title, first=first, position=position)
 
@@ -589,52 +683,79 @@ def write_legend_sheet(root, styles):
     return register_sheet(root, ws, LEGEND_TITLE, first=True)
 
 
+MAP_WIDTHS = [2.5, 40, 14, 15, 20, 22, 46]   # column A (spacer), then B:G
+MAP_TABLE_WIDTH = len(MAP_WIDTHS) - 1         # header bars and row lines run B:G
+
+
 def _v(d, key):
-    """Prefer the raw number (so it right-aligns and stays a number), else the text.
-    Numbers are rounded so the map reads cleanly: 2 decimals, or 4 significant
-    figures for small values such as rates."""
+    """(value, number format) for a map cell. Prefer the raw number, so it stays a
+    number and right-aligns, shown in the cell's own format from the model (a rate
+    as a %, money with commas); else the text. Numbers are rounded so the map reads
+    cleanly: 2 decimals, or 4 significant figures for small values such as rates."""
     v = d.get("raw")
     if v is None:
-        return d[key]
+        return d[key], None
     if isinstance(v, float):
-        return round(v, 2) if abs(v) >= 1 else float(f"{v:.4g}")
-    return v
+        v = round(v, 2) if abs(v) >= 1 else float(f"{v:.4g}")
+        if v.is_integer():
+            v = int(v)
+    nf = d.get("numfmt") or "General"
+    if nf == "General":
+        nf = "#,##0" if isinstance(v, int) else ("#,##0.00" if abs(v) >= 1 else "0.00##")
+    return v, nf
 
 
 def build_map_rows(m):
     """Rows for the Model map tab, from map_workbook.py's map.json."""
-    H = "header"
+    H, T = "header", "title"
+    C = "#,##0"
     rows = [[("Model map", H)],
-            [(f"How {m['file']} fits together. Generated {dt.date.today().strftime('%d %B %Y')}; "
-              "roles and labels are inferred, so check them.", None)], []]
-    rows.append([("Tab, in the order data flows", H), ("Step", H), ("Role", H), ("Reads from", H), ("Feeds", H),
-                 ("What it holds", H)])
-    for t in sorted(m["tabs"], key=lambda t: t["layer"]):
+            [(f"How {m['file']} fits together. Generated {dt.date.today().strftime('%d %B %Y')}. "
+              "Roles and labels are inferred from the layout, so check them.", None)], []]
+
+    rows.append([("1. How the tabs fit together, in the order data flows", T)])
+    rows.append([("Tab", H), ("Step", H), ("Role", H), ("Reads from", H), ("Feeds", H), ("What it holds", H)])
+    tabs = [t for t in m["tabs"] if t["role"] != "divider"]
+    dividers = [t["name"] for t in m["tabs"] if t["role"] == "divider"]
+    for t in sorted(tabs, key=lambda t: t["layer"]):
         name = t["name"] + (" (hidden)" if t["state"] != "visible" else "")
         what = t["title"] or "; ".join(t["row_labels"][:4])
-        rows.append([(name, None), (t["layer"] + 1, None), (t["role"], None),
-                     (", ".join(t["reads_from"]) or "-", None), (", ".join(t["feeds"]) or "-", None), (what, None)])
+        rows.append([(name, None), (t["layer"] + 1, None, "0"), (t["role"].capitalize(), None),
+                     (", ".join(t["reads_from"]) or "-", None), (", ".join(t["feeds"]) or "-", None),
+                     (what or "-", None)])
+    if dividers:
+        rows.append([("Section divider tabs (no data, not part of the flow): " + ", ".join(dividers) + ".", None)])
     rows.append([])
-    rows.append([("Key inputs: change these to change the model", H), ("Cell", H), ("Value", H),
-                 ("Formulas using it", H), ("Other tabs using it", H)])
+
+    rows.append([("2. Key inputs: change these to change the model", T)])
+    rows.append([("Input", H), ("Cell", H), ("Value", H), ("Formulas using it", H),
+                 ("Other tabs using it", H)])
     for d in m["key_inputs"][:25]:
-        rows.append([(d["label"] or "-", None), (d["cell"], None), (_v(d, "value"), None),
-                     (d["used_by"], None), (", ".join(d["other_tabs"]) or "-", None)])
+        v, nf = _v(d, "value")
+        rows.append([(d["label"] or "-", None), (d["cell"], None), (v, None, nf),
+                     (d["used_by"], None, C), (", ".join(d["other_tabs"]) or "-", None)])
     if m["switches"]:
         rows.append([])
-        rows.append([("Switches and dropdowns", H), ("Cells", H), ("Current", H), ("Options", H)])
+        rows.append([("3. Switches and dropdowns: scenario controls", T)])
+        rows.append([("Switch", H), ("Cell", H), ("Current", H), ("Options", H)])
         for d in m["switches"]:
-            rows.append([(d["label"] or "-", None), (d["cells"], None), (d["current"], None), (d["options"], None)])
+            opts = str(d["options"]).strip('"').replace(",", ", ") or "-"
+            rows.append([(d["label"] or "-", None), (d["cells"], None), (d["current"] or "-", None), (opts, None)])
+    n = 4 if m["switches"] else 3
     rows.append([])
-    rows.append([("Results", H), ("Cells", H), ("Latest value", H), ("Used by", H)])
+    rows.append([(f"{n}. Results: where the answers are", T)])
+    rows.append([("Result", H), ("Cell", H), ("Latest value", H), ("Used by", H)])
     for d in m["outputs_picked_up"][:20]:
-        rows.append([(d["label"] or "-", None), (d["cell"], None), (_v(d, "value"), None), (", ".join(d["read_by"]), None)])
+        v, nf = _v(d, "value")
+        rows.append([(d["label"] or "-", None), (d["cell"], None), (v, None, nf), (", ".join(d["read_by"]), None)])
     for d in [e for e in m["end_results"] if e["headline"]][:20]:
-        rows.append([(d["label"] or "-", None), (d["cells"], None), (_v(d, "last_value"), None), ("final result", None)])
+        v, nf = _v(d, "last_value")
+        rows.append([(d["label"] or "-", None), (d["cells"], None), (v, None, nf), ("Final result", None)])
     rows.append([])
-    rows.append([("Things to watch", H)])
+    rows.append([(f"{n + 1}. Things to watch", T)])
+    rows.append([("Issue", H), ("Detail", H)])
     for r in m["risks"] or [{"what": "Nothing obvious", "detail": "No structural red flags found."}]:
-        rows.append([(f"{r['what']}: {r['detail']}", None)])
+        rows.append([(r["what"], None), (r["detail"], None)])
     return rows
 
 
@@ -662,8 +783,8 @@ def main(src, analysis, out, map_json=None, map_only=False):
     if map_json:
         m = json.load(open(map_json))
         part, result["map_tab"] = write_rows_sheet(work, build_map_rows(m), styles, "Model map",
-                                                   [2.5, 44, 30, 22, 30, 30, 60],
-                                                   position=None if map_only else 1, first=map_only)
+                                                   MAP_WIDTHS, position=None if map_only else 1,
+                                                   first=map_only, table_width=MAP_TABLE_WIDTH)
         extra.append(part)
     if not map_only:
         log_part, result["log_tab"] = write_log_sheet(work, rows, styles)

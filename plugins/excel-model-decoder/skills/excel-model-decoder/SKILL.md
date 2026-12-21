@@ -30,7 +30,7 @@ python scripts/map_workbook.py "<workbook.xlsx>" /home/claude/map
 
 Writes `map.md` (read this first), `map.json` (structured, used for the Model map tab) and `flow.mmd` (Mermaid diagram of tab-to-tab flow). It works out:
 
-- **Tabs in flow order**, each with an inferred role (input, calculation, output, standalone), what it reads from and feeds, its title, column headers and row labels.
+- **Tabs in flow order**, each with an inferred role (input, calculation, output, standalone, or divider for an almost-empty section-break tab such as `INPUTS >`), what it reads from and feeds, its title, column headers and row labels.
 - **Flow diagram**: which tabs feed which, with the number of formulas on each link, hidden tabs dashed, external files shown.
 - **Key inputs**: typed values that formulas actually use, ranked by how widely (other tabs first), with their labels and current values.
 - **Switches**: dropdowns (data validation lists) and CHOOSE/INDEX selectors, which are usually scenario controls.
@@ -87,7 +87,7 @@ Cells (if a cell qualifies for more than one, the higher row wins):
 | Formula inconsistent with its neighbours (incl. a typed value sitting in a block of formulas) | #C00000 | white | none |
 | Formula with a hard-coded number inside (e.g. `=B4*1.2`, `/12`, `+50000`) | #E06666 | white | none |
 | Header / row label, incl. typed years or dates used as column headers | #1F3864 (header colour, see "Make it yours") | white, bold | none |
-| Hard-coded value (numbers, dates, %, and text data in tables) | #DAE9F8 | black | thin dashed, dark grey #595959 |
+| Hard-coded value (numbers, dates, %, text data in tables, and text a formula reads or a dropdown sets, e.g. a scenario switch) | #DAE9F8 | black | thin dashed, dark grey #595959 |
 | Formula (incl. formula-driven date headers such as EOMONTH) | #F7C7AC | black | thin dashed, dark grey |
 | Direct link (`=A1`, `=+A1`, `=-A1`, `=Sheet!A1`) or lookup | #D9D9D9 | black | none |
 | Output: the result of a tab that other tabs pick up, usually totals at the top, bottom or side of a block. Judgement, use sparingly | #C1F0C8 | black | none |
@@ -131,7 +131,7 @@ Workbook: gridlines off on every tab.
    ```bash
    python scripts/apply.py "<input.xlsx>" /home/claude/analysis.json "/mnt/user-data/outputs/<name> - decoded.xlsx" --map /home/claude/map/map.json
    ```
-   `--map` (optional, recommended) adds a black **Model map** tab straight after the Legend: tabs in flow order with what each reads and feeds, key inputs, switches, results and things to watch. It is the documentation the workbook never had.
+   `--map` (optional, recommended) adds a black **Model map** tab straight after the Legend: tabs in flow order with what each reads and feeds, key inputs, switches, results and things to watch, as numbered sections with equal-width header bars. Values keep the model's own number formats (rates as %, money with thousands separators, negatives in brackets where the model uses them), and anything in General format is shown with commas and at most 2 decimals. It is the documentation the workbook never had.
 
    To add only the Model map, with no repaint, Legend or Change log (for a user who wants the formatting left alone):
    ```bash

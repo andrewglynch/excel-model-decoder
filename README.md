@@ -16,6 +16,28 @@ Your original file is never changed. Everything is written to a new copy.
 
 *Above: a repainted calculation tab. The dark red cell is a formula that differs from its neighbours (someone added `+500`). The pink rows have numbers typed inside the formula (a 10% cost assumption and a `/12`) rather than in an input cell.*
 
+## Before and after
+
+Everything below comes from the test model in [`examples/`](examples), run through the skill as it is.
+
+**Tabs coloured by job.** Inputs blue, calculations orange, outputs green, section dividers purple. The Legend and Model map go at the front and the Change log at the back, all in black.
+
+![Tab bar before and after: plain white tabs become blue, orange, green and purple, with black Legend, Model map and Change log tabs](docs/images/tabs-before-after.png)
+
+*Tab bar drawn from the tab names and colours saved in each file. The hidden Lookups tab gets coloured too, but Excel doesn't show hidden tabs in the bar.*
+
+**Inputs in blue.** Every typed value the model runs on gets a light blue fill and a dashed border, so you can see straight away what you're allowed to change. That includes the Scenario dropdown, because twelve formulas read it.
+
+![Inputs tab before and after: typed assumptions turn light blue with dashed borders, labels navy](docs/images/inputs-before-after.png)
+
+**Calculations, links and warnings.** Formulas go orange, straight links and lookups grey, and totals picked up by other tabs green. Problems stand out: pink for numbers typed inside formulas (the `/12` in staff costs and the 10% in other costs), dark red for a formula out of step with its row (someone added `+500` in September).
+
+![Calculation tab before and after](docs/images/calc-before-after.png)
+
+**Summary tabs stay clean.** On output tabs, figures nothing else reads are left white for display, and links back to the workings go grey.
+
+![Summary tab before and after](docs/images/summary-before-after.png)
+
 ## What you get
 
 | | |
@@ -25,7 +47,9 @@ Your original file is never changed. Everything is written to a new copy.
 | **Legend tab** | What every cell and tab colour means, at the front of the workbook. |
 | **Change log tab** | Every flagged cell, for checking (delete it before sharing if you like). |
 
-![The Model map tab](docs/images/model-map.png)
+![The Model map tab: numbered sections for tab flow, key inputs, switches, results and things to watch](docs/images/model-map.png)
+
+*The Model map shows values in the model's own number formats: the tax rate as 25%, money with thousands separators, losses in brackets.*
 
 See [`examples/`](examples) for a test model before and after, and the full map Claude produced for it.
 
@@ -35,16 +59,16 @@ See [`examples/`](examples) for a test model before and after, and the full map 
 1. Download `excel-model-decoder-skill.zip` from the [latest release](../../releases/latest).
 2. Go to the **Plugins** page, select **Add**, then **Upload plugin**, and choose the zip.
 
-Or, to receive updates, select **Add marketplace** on the same page and give it this repository: `YOUR-GITHUB-USERNAME/excel-model-decoder`.
+Or, to receive updates, select **Add marketplace** on the same page and give it this repository: `andrewglynch/excel-model-decoder`.
 
 On Team and Enterprise plans, your organisation's admin settings decide whether you can add skills and marketplaces.
 
 **In Claude Code:**
 ```bash
-claude plugin marketplace add YOUR-GITHUB-USERNAME/excel-model-decoder
+claude plugin marketplace add andrewglynch/excel-model-decoder
 claude plugin install excel-model-decoder@excel-model-decoder-marketplace
 ```
-(Or from inside a session, `/plugin marketplace add YOUR-GITHUB-USERNAME/excel-model-decoder`.)
+(Or from inside a session, `/plugin marketplace add andrewglynch/excel-model-decoder`.)
 
 **Requirements:** Python 3 with `openpyxl` and `lxml`, which Claude's own environment already has. LibreOffice is optional, for recalculating files and rendering previews.
 
@@ -72,6 +96,10 @@ Upload an `.xlsx` or `.xlsm` file and ask things like:
 | Dark red | Warning: a formula that differs from those around it. |
 
 Tab colours follow the same idea: blue for inputs, orange for calculations, green for outputs, purple for section dividers, black for admin tabs (Legend, Model map, Change log).
+
+Every repainted workbook opens on this Legend tab:
+
+![The Legend tab](docs/images/legend.png)
 
 **Make it your own:** all colours live in one file, [`scripts/palette.py`](plugins/excel-model-decoder/skills/excel-model-decoder/scripts/palette.py). Change `HEADER_FILL` to your brand colour (dark enough for white text) and everything follows.
 

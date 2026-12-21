@@ -150,6 +150,15 @@ def scc(nodes, edges):
     return out
 
 
+def looks_like_divider(W, name, t):
+    """A section divider tab: no formulas, almost empty, a divider-style name
+    (arrows, dashes, ALL CAPS, "section", "start", "end")."""
+    if t["formulas"] or len(W.cells.get(name, {})) > 6:
+        return False
+    caps = name.strip() == name.strip().upper() and any(ch.isalpha() for ch in name)
+    return caps or bool(re.search(r"[<>=|#*~_]|-{2,}|\b(section|start|end|divider)\b", name, re.I))
+
+
 def flow(W, tabs):
     edges = W.tab_edges()
     names = W.sheets
@@ -177,7 +186,7 @@ def flow(W, tabs):
         t = tabs[n]
         mostly_inputs = t["inputs"] > t["formulas"]
         if not indeg[n] and not outdeg[n]:
-            roles[n] = "standalone"
+            roles[n] = "divider" if looks_like_divider(W, n, t) else "standalone"
         elif not indeg[n]:
             roles[n] = "input" if mostly_inputs or not t["formulas"] else "source calculation"
         elif not outdeg[n]:
@@ -191,7 +200,8 @@ def flow(W, tabs):
 def mermaid(W, edges, layers, roles, tabs):
     ids = {n: f"T{i}" for i, n in enumerate(W.sheets)}
     colour = {"input": P.TAB["input"], "source calculation": P.TAB["calculation"],
-              "calculation": P.TAB["calculation"], "output": P.TAB["output"], "standalone": "FFFFFF"}
+              "calculation": P.TAB["calculation"], "output": P.TAB["output"], "standalone": "FFFFFF",
+              "divider": P.TAB["divider"]}
     lines = ["flowchart LR"]
     for n in sorted(W.sheets, key=lambda x: (layers[x], W.sheets.index(x))):
         lab = n.replace('"', "'")
@@ -218,15 +228,27 @@ def mermaid(W, edges, layers, roles, tabs):
 
 
 # ---- inputs, switches, outputs -----------------------------------------------------
-def fmt(v):
+def numfmt(W, sheet, r, c):
+    """The cell's own number format ("General" if none), so the map can show values as the model does."""
+    cell = W.cells.get(sheet, {}).get((r, c))
+    return getattr(cell, "number_format", None) or "General"
+
+
+def fmt(v, nf="General"):
+    """Readable text for a value: percentages as %, money-sized numbers with commas and
+    no more than 2 decimals, small numbers to 4 significant figures."""
     if v is None:
         return ""
     if isinstance(v, bool):
         return str(v)
+    if isinstance(v, (int, float)) and "%" in (nf or ""):
+        return f"{v:.1%}".replace(".0%", "%")
     if isinstance(v, float):
-        if abs(v) < 1 and v != 0:
+        if v.is_integer():
+            return f"{int(v):,}"
+        if abs(v) < 1:
             return f"{v:.4g}"
-        return f"{v:,.2f}".rstrip("0").rstrip(".")
+        return f"{v:,.2f}"
     if isinstance(v, int):
         return f"{v:,}"
     if hasattr(v, "strftime"):
@@ -248,8 +270,9 @@ def key_inputs(W, dep, from_tabs):
             direct = (sh, r, c) in W.single_refd
             if isinstance(v, str) and not direct:   # text in a lookup table is data, not a driver
                 continue
-            out.append({"cell": f"{qs(sh)}!{a1(r, c)}", "label": W.label(sh, r, c), "value": fmt(v),
-                        "raw": v if is_number(v) else None,
+            out.append({"cell": f"{qs(sh)}!{a1(r, c)}", "label": W.label(sh, r, c),
+                        "value": fmt(v, numfmt(W, sh, r, c)),
+                        "raw": v if is_number(v) else None, "numfmt": numfmt(W, sh, r, c),
                         "used_by": k, "other_tabs": sorted(from_tabs.get((sh, r, c), [])), "direct": direct})
     out.sort(key=lambda d: (not d["direct"], -len(d["other_tabs"]), -d["used_by"]))
     return out
@@ -290,8 +313,9 @@ def key_outputs(W, roles, dep, from_tabs):
     for (sh, r, c), tabs_ in from_tabs.items():
         if (sh, r, c) in W.formulas:
             picked.append({"cell": f"{qs(sh)}!{a1(r, c)}", "label": W.label(sh, r, c),
-                           "value": fmt(W.value(sh, r, c)), "read_by": sorted(tabs_),
-                           "raw": W.value(sh, r, c) if is_number(W.value(sh, r, c)) else None})
+                           "value": fmt(W.value(sh, r, c), numfmt(W, sh, r, c)), "read_by": sorted(tabs_),
+                           "raw": W.value(sh, r, c) if is_number(W.value(sh, r, c)) else None,
+                           "numfmt": numfmt(W, sh, r, c)})
     picked.sort(key=lambda d: (-len(d["read_by"]), d["cell"]))
     # end results: formulas on output (sink) tabs that no other tab reads; one line per row
     ends = []
@@ -307,7 +331,8 @@ def key_outputs(W, roles, dep, from_tabs):
             lab = W.row_label(sh, r, cols[0])
             last = W.value(sh, r, cols[-1])
             ends.append({"tab": sh, "row": r, "cells": f"{qs(sh)}!{box_a1((r, cols[0], r, cols[-1]))}",
-                         "label": lab, "last_value": fmt(last), "raw": last if is_number(last) else None,
+                         "label": lab, "last_value": fmt(last, numfmt(W, sh, r, cols[-1])),
+                         "raw": last if is_number(last) else None, "numfmt": numfmt(W, sh, r, cols[-1]),
                          "headline": bool(RESULT_WORDS.search(lab or ""))})
     ends.sort(key=lambda d: (not d["headline"], W.sheets.index(d["tab"]), d["row"]))
     return picked, ends
