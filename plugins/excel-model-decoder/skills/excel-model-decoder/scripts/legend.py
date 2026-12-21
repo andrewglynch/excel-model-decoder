@@ -39,7 +39,7 @@ _TAB_TEXT = [
     ("calculation", False, "Calculation tab", "Workings. Mostly formulas."),
     ("output", False, "Output tab", "Results and summaries for the reader."),
     ("divider", True, "Section divider", "Marks the start of a new section of tabs."),
-    ("control", True, "Control tab", "Legend, model map, change logs, checks and other admin."),
+    ("control", True, "Control tab", "Legend, Model map, Suggested fixes, checks and other admin."),
 ]
 
 FOOTNOTES = [

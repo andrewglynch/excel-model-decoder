@@ -21,7 +21,11 @@ fixes) and notes, so the result can be decoded again from scratch. The Checks
 tab is kept: it is part of the model now.
 
 Adopted fixes that need judgement (how "claude" or "you") are listed in the
-output for Claude to do by hand or explain. Every Yes/No answer is written to
+output for Claude to do by hand or explain. Two of them are mechanical once
+Claude has checked them, so fix.py does apply them when adopted: repoint_external
+(check the internal tab is laid out like the other file's copy first; --decline
+it if not) and unit_conversion. A rogue formula marked "claude" is listed, not
+applied: Claude decides the formula and sets it with --formula. Every Yes/No answer is written to
 --decisions so suggest_fixes.py --previous can remember them next round.
 
 Edited formulas lose their saved results, and the workbook is set to recalculate
@@ -119,6 +123,7 @@ class SheetEdit:
                 if other is not c and of is not None and of.get("t") == "shared" and of.get("si") == si:
                     self._plain(other, self.formula(other.get("r")) or "")
         self._plain(c, text)
+        self.formulas[ref] = text if text.startswith("=") else "=" + text   # later edits build on this one
 
     def new_cell(self, ref, style=None):
         r, col = rc(ref)
@@ -191,29 +196,30 @@ class SheetEdit:
         PK.write(self.tree, self.root / self.part)
 
 
-def style_like(edit, col, want_pct):
-    """A style index from an existing value cell in this column (percent-formatted if wanted)."""
-    styles = PK.parse(edit.root / "xl/styles.xml").getroot()
-    xfs = styles.find(N + "cellXfs")
-    nfs = styles.find(N + "numFmts")
-    fmts = {f.get("numFmtId"): f.get("formatCode") for f in (nfs if nfs is not None else [])}
-    best = None
+def style_like(edit, col):
+    """A style index from an existing typed number in this column, so a new input looks like
+    its neighbours (its number format is then set explicitly)."""
     for ref, c in edit.cells.items():
-        if rc(ref)[1] != col or c.find(N + "v") is None or c.get("t") not in (None, "n"):
-            continue
-        s = int(c.get("s", "0"))
-        fid = xfs[s].get("numFmtId", "0")
-        code = fmts.get(fid, {"9": "0%", "10": "0.00%"}.get(fid, ""))
-        is_pct = "%" in code
-        if is_pct == want_pct and "y" not in code.lower() and "d" not in code.lower():
-            return s
-        best = best if best is not None else s
-    return best
+        if rc(ref)[1] == col and c.find(N + "v") is not None and c.find(N + "f") is None \
+                and c.get("t") in (None, "n"):
+            return int(c.get("s", "0"))
+    return 0
+
+
+def input_format(value):
+    """Number format for a new input cell, from its value (never inherited: a date
+    format on the column would show 416 as Feb-01)."""
+    v = float(value)
+    if 0 < abs(v) < 1:
+        return "0.0%"
+    return "#,##0" if v == int(v) else "#,##0.00"
 
 
 def apply_fixes(root, src, adopted, hand=()):
+    import apply as AP
     root = Path(root)
     wbf = openpyxl.load_workbook(src)         # formulas, with shared formulas expanded
+    styles = AP.Styles(root / "xl/styles.xml")
     edits = {}
 
     def edit(name):
@@ -224,16 +230,21 @@ def apply_fixes(root, src, adopted, hand=()):
         return edits[name]
 
     done, manual, problems = [], [], []
+    verify = []    # (fix id, sheet, cells, reference text, expected count)
 
-    # move numbers out of formulas: inputs go in a block under the input tab's last row
+    # move numbers out of formulas: inputs go in a block under the input tab's last row.
+    # Every edit reads the cell's current formula, so several moves on the same cells stack.
     moves = [s for s in adopted if s["type"] == "move_hardcode"]
+    for s in moves:                                   # older fixes.json: one number per fix
+        if "numbers" not in s:
+            s["numbers"] = [{"number": s["number"], "label": s["label"]}]
     by_target = defaultdict(list)
     for s in moves:
         by_target[s.get("target")].append(s)
     for target, lst in by_target.items():
         if not target or target not in wbf.sheetnames:
             for s in lst:
-                problems.append(f"{s['id']}: no input tab to move {s['number']} to; Claude to place it by hand")
+                problems.append(f"{s['id']}: no input tab to move the numbers to; Claude to place them by hand")
                 manual.append(s)
             continue
         e = edit(target)
@@ -244,40 +255,96 @@ def apply_fixes(root, src, adopted, hand=()):
         r = e.last_row() + 2
         lab_style = next((e.cells[x].get("s") for x in e.cells if rc(x)[1] == lab_col
                           and e.cells[x].get("t") in ("s", "inlineStr")), None)
+        base_style = style_like(e, val_col)
         e.put_text(f"{get_column_letter(lab_col)}{r}", "Moved out of formulas", lab_style)
-        e.widen(lab_col, max(len(s["label"]) for s in lst) * 1.15 + 2)
+        e.widen(lab_col, max(len(n["label"]) for s in lst for n in s["numbers"]) * 1.15 + 2)
         for s in lst:
-            r += 1
-            num = float(s["number"])
-            pct = 0 < abs(num) < 1
-            e.put_text(f"{get_column_letter(lab_col)}{r}", s["label"], lab_style)
-            e.put_number(f"{get_column_letter(val_col)}{r}", s["number"], style_like(e, val_col, pct))
-            ref = f"{PK.quote_sheet(target)}!${get_column_letter(val_col)}${r}"
-            changed = 0
-            for cell in s["cells"]:
+            placed = []
+            for item in s["numbers"]:
+                r += 1
+                num = float(item["number"])
+                e.put_text(f"{get_column_letter(lab_col)}{r}", item["label"], lab_style)
+                e.put_number(f"{get_column_letter(val_col)}{r}", item["number"],
+                             styles.numfmt(base_style, input_format(item["number"])))
+                ref = f"{PK.quote_sheet(target)}!${get_column_letter(val_col)}${r}"
                 fe = edit(s["sheet"])
+                changed = 0
+                for cell in s["cells"]:
+                    f = fe.formula(cell)
+                    if not f:
+                        continue
+                    tok = Tokenizer(f)
+                    hits = [t for t in buried_tokens(tok.items) if float(t.value) == num]
+                    for t in hits:
+                        t.value = ref
+                    if hits:
+                        fe.set_formula(cell, "=" + "".join(t.value for t in tok.items))
+                        changed += 1
+                verify.append((s["id"], s["sheet"], s["cells"], ref, changed))
+                placed.append(f"{item['number']} to {target}!{get_column_letter(val_col)}{r} ('{item['label']}', "
+                              f"{changed} formula{'s' if changed != 1 else ''})")
+            done.append(f"{s['id']}: moved " + "; ".join(placed))
+
+    for s in adopted:
+        if s["type"] == "align_formula" and s.get("how") == "claude":
+            manual.append(s)          # needs a decision about which formula: Claude sets it with --formula
+        elif s["type"] == "align_formula":
+            edit(s["sheet"]).set_formula(s["cell"], s["formula"])
+            done.append(f"{s['id']}: {s['sheet']}!{s['cell']} now {s['formula']}")
+        elif s["type"] == "repoint_external":
+            fe = edit(s["sheet"])
+            pat = re.compile(r"'?\[" + re.escape(str(s["ext"])) + r"\]" + re.escape(s["tab"].replace("'", "''"))
+                             + r"'?!")
+            n = 0
+            for cell in s["cells"]:
+                f = fe.formula(cell)
+                if f and pat.search(f):
+                    fe.set_formula(cell, pat.sub(PK.quote_sheet(s["tab"]) + "!", f))
+                    n += 1
+            done.append(f"{s['id']}: {n} formula{'s' if n != 1 else ''} on {s['sheet']} now read this file's "
+                        f"{s['tab']} tab")
+            if n != len(s["cells"]):
+                problems.append(f"{s['id']}: expected {len(s['cells'])} formulas to repoint, changed {n}")
+        elif s["type"] == "unit_conversion":
+            fe = edit(s["sheet"])
+            n = 0
+            for cell in s["cells"]:
                 f = fe.formula(cell)
                 if not f:
                     continue
-                tok = Tokenizer(f)
-                hits = [t for t in buried_tokens(tok.items) if float(t.value) == num]
-                for t in hits:
-                    t.value = ref
-                if hits:
-                    fe.set_formula(cell, "=" + "".join(t.value for t in tok.items))
-                    changed += 1
-            done.append(f"{s['id']}: {s['number']} moved to {target}!{get_column_letter(val_col)}{r} "
-                        f"('{s['label']}'); {changed} formula(s) now point at it")
-
-    for s in adopted:
-        if s["type"] == "align_formula":
-            edit(s["sheet"]).set_formula(s["cell"], s["formula"])
-            done.append(f"{s['id']}: {s['sheet']}!{s['cell']} now {s['formula']}")
+                items = Tokenizer(f).items
+                keep, i, hit = [], 0, False
+                while i < len(items):
+                    t = items[i]
+                    nxt = items[i + 1] if i + 1 < len(items) else None
+                    if t.value == "/" and nxt is not None and nxt.subtype == "NUMBER" \
+                            and float(nxt.value) == float(s["divisor"]):
+                        i += 2
+                        hit = True
+                        continue
+                    keep.append(t.value)
+                    i += 1
+                if hit:
+                    fe.set_formula(cell, "=" + "".join(keep))
+                    c = fe.cells[cell]
+                    c.set("s", str(styles.numfmt(int(c.get("s", "0")), s["numfmt"])))
+                    n += 1
+            done.append(f"{s['id']}: /{s['divisor']} taken out of {n} formula{'s' if n != 1 else ''} on "
+                        f"{s['sheet']}; shown in {'thousands' if float(s['divisor']) == 1000 else 'millions'} "
+                        "by number format")
     for ref, formula in hand:
         sheet, cell = ref.rsplit("!", 1)
         sheet = sheet.strip("'").replace("''", "'")
         edit(sheet).set_formula(cell.replace("$", ""), formula)
         done.append(f"{ref} now {formula}")
+
+    # check every reported move really landed: count formulas pointing at each new input
+    for fid, sheet, cells, ref, expected in verify:
+        fe = edit(sheet)
+        found = sum(1 for c in cells if ref.split("!")[-1] in (fe.formula(c) or "")
+                    and ref.split("!")[0].strip("'") in (fe.formula(c) or "").replace("'", ""))
+        if found != expected or expected == 0:
+            problems.append(f"{fid}: {ref} should drive {expected} formula(s) but {found} point at it")
 
     for e in edits.values():
         e.save()
@@ -294,14 +361,15 @@ def apply_fixes(root, src, adopted, hand=()):
 
     checks = [s for s in adopted if s["type"] == "add_check"]
     if checks:
-        add_checks(root, wbf, checks)
+        add_checks(root, wbf, checks, styles)
         done += [f"{s['id']}: check added - {s['name']}" for s in checks]
+    styles.save()
 
     manual += [s for s in adopted if s["type"] == "manual"]
     return done, manual, problems
 
 
-def add_checks(root, wbf, new):
+def add_checks(root, wbf, new, styles):
     """Create (or extend) the Checks tab at the end of the workbook."""
     import apply as AP
     existing = []
@@ -327,9 +395,7 @@ def add_checks(root, wbf, new):
                      (AP.Formula(f'IF(ISERROR(C{r}),"CHECK",IF(ROUND(C{r},2)=0,"OK","CHECK"))'), None)])
     # the Difference column is all formulas, so the header goes right
     rows[4][1] = ("Difference", "header")
-    styles = AP.Styles(Path(root) / "xl/styles.xml")
     AP.write_rows_sheet(root, rows, styles, CHECKS, [2.5, 52, 14, 14], table_width=3)
-    styles.save()
 
 
 def finish(root):
@@ -363,8 +429,10 @@ def strip(root):
     PK.remove_decoder_notes(root)
 
 
-def main(src, out, decisions=None, strip_only=False, hand=()):
+def main(src, out, decisions=None, strip_only=False, hand=(), adopt=(), decline=()):
     choices = [] if strip_only else read_choices(src)
+    # answers given on the command line (for testing, or when the user says them in chat)
+    choices = [("Yes" if s["id"] in adopt else "No" if s["id"] in decline else a_, s) for a_, s in choices]
     work = Path(tempfile.mkdtemp())
     with zipfile.ZipFile(src) as z:
         order = [i.filename for i in z.infolist()]
@@ -404,5 +472,8 @@ if __name__ == "__main__":
     ap.add_argument("--strip-only", action="store_true", help="only remove this skill's tabs and notes")
     ap.add_argument("--formula", nargs=2, action="append", default=[], metavar=("CELL", "FORMULA"),
                     help='set a formula decided by hand, e.g. --formula "Summary!C8" "=Calc!N6"')
+    ap.add_argument("--adopt", default="", help="fix ids to treat as Yes, e.g. F01,F05 (overrides the tab)")
+    ap.add_argument("--decline", default="", help="fix ids to treat as No, e.g. F02")
     ns = ap.parse_args()
-    main(ns.src, ns.out, ns.decisions, ns.strip_only, ns.formula)
+    split = lambda x: {i.strip().upper() for i in x.split(",") if i.strip()}  # noqa: E731
+    main(ns.src, ns.out, ns.decisions, ns.strip_only, ns.formula, split(ns.adopt), split(ns.decline))

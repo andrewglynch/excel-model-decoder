@@ -269,7 +269,10 @@ def fmt(v, nf="General"):
     return s if len(s) <= 40 else s[:37] + "..."
 
 
-def key_inputs(W, dep, from_tabs):
+RECORD_COLUMN = 5   # this many typed inputs down one column = a list of records, shown as one entry
+
+
+def key_inputs(W, dep, from_tabs, roles=None):
     out = []
     for sh in W.sheets:
         for (r, c), cell in W.cells[sh].items():
@@ -286,7 +289,46 @@ def key_inputs(W, dep, from_tabs):
                         "value": fmt(v, numfmt(W, sh, r, c)),
                         "raw": v if is_number(v) else None, "numfmt": numfmt(W, sh, r, c),
                         "used_by": k, "other_tabs": sorted(from_tabs.get((sh, r, c), [])), "direct": direct})
-    out.sort(key=lambda d: (not d["direct"], -len(d["other_tabs"]), -d["used_by"]))
+    # a column of per-record values (one row per person or item) is one input, labelled by its
+    # column header: ranking it row by row buries the real drivers, and row labels can be names
+    cols = defaultdict(list)
+    for d in out:
+        sh, ref = d["cell"].rsplit("!", 1)
+        m = re.match(r"([A-Z]+)(\d+)", ref)
+        cols[(sh, m.group(1))].append((int(m.group(2)), d))
+    merged = []
+
+    def record_list(sh, col, lst):
+        """A list of records (one row per person or item) sits in a table with other
+        input columns on the same rows; a block of assumptions has one value column."""
+        if len(lst) >= 20:
+            return True
+        rows = {r for r, _ in lst}
+        for (sh2, col2), other in cols.items():
+            if sh2 == sh and col2 != col and len(other) >= RECORD_COLUMN \
+                    and len(rows & {r for r, _ in other}) >= 0.8 * min(len(rows), len(other)):
+                return True
+        return False
+
+    for (sh, col), lst in cols.items():
+        if len(lst) < RECORD_COLUMN or not record_list(sh, col, lst):
+            merged += [d for _, d in lst]
+            continue
+        lst.sort(key=lambda x: x[0])
+        first = lst[0][1]
+        header = first["label"].split(" / ")[-1] if first["label"] else ""
+        vals = {d["value"] for _, d in lst}
+        merged.append({"cell": f"{sh}!{col}{lst[0][0]}:{col}{lst[-1][0]}",
+                       "label": f"{header or 'Values'} (list of {len(lst)})",
+                       "value": f"all {first['value']}" if len(vals) == 1 else f"{len(lst)} values",
+                       "raw": None, "used_by": sum(d["used_by"] for _, d in lst),
+                       "other_tabs": sorted(set().union(*[d["other_tabs"] for _, d in lst])),
+                       "direct": any(d["direct"] for _, d in lst), "records": len(lst)})
+    out = merged
+    on_output = lambda d: (roles or {}).get(d["cell"].rsplit("!", 1)[0].strip("'").replace("''", "'")) \
+        == "output"  # noqa: E731
+    # typed numbers on output tabs (targets, budgets) come first: they drive the headline directly
+    out.sort(key=lambda d: (not d["direct"], not on_output(d), -len(d["other_tabs"]), -d["used_by"]))
     return out
 
 
@@ -320,6 +362,20 @@ def switches(W, tabs, dep):
     return out
 
 
+def block_title(W, sh, r, c):
+    """The title over a block of columns: the second text found going up from row r in
+    column c (the first is usually the column header), else the first."""
+    found = []
+    for rr in range(r - 1, 0, -1):
+        cell = W.cells.get(sh, {}).get((rr, c))
+        v = cell.value if cell is not None else None
+        if isinstance(v, str) and not formula_text(v):
+            found.append(v.strip())
+            if len(found) == 2:
+                break
+    return found[-1] if found else ""
+
+
 def key_outputs(W, roles, dep, from_tabs):
     picked = []
     for (sh, r, c), tabs_ in from_tabs.items():
@@ -340,13 +396,30 @@ def key_outputs(W, roles, dep, from_tabs):
                 rows[r].append(c)
         for r in sorted(rows):
             cols = sorted(rows[r])
+            # side-by-side blocks on one row (a base case at C:E, an alternative at K:M) are
+            # separate results: split where other cells on the row leave a gap of 2+ columns
+            runs, cur = [], [cols[0]]
+            for c in cols[1:]:
+                if c - cur[-1] > 2:
+                    runs.append(cur)
+                    cur = [c]
+                else:
+                    cur.append(c)
+            runs.append(cur)
             lab = W.row_label(sh, r, cols[0])
-            last = W.value(sh, r, cols[-1])
-            ends.append({"tab": sh, "row": r, "cells": f"{qs(sh)}!{box_a1((r, cols[0], r, cols[-1]))}",
-                         "label": lab, "last_value": fmt(last, numfmt(W, sh, r, cols[-1])),
-                         "raw": last if is_number(last) else None, "numfmt": numfmt(W, sh, r, cols[-1]),
-                         "headline": bool(RESULT_WORDS.search(lab or ""))})
-    ends.sort(key=lambda d: (not d["headline"], W.sheets.index(d["tab"]), d["row"]))
+            for run in runs:
+                title = block_title(W, sh, r, run[0]) if len(runs) > 1 else ""
+                last = W.value(sh, r, run[-1])
+                is_err = isinstance(last, str) and last.startswith("#")
+                ends.append({"tab": sh, "row": r, "cells": f"{qs(sh)}!{box_a1((r, run[0], r, run[-1]))}",
+                             "label": lab + (f" ({title})" if title else ""),
+                             "last_value": fmt(last, numfmt(W, sh, r, run[-1])),
+                             "raw": last if is_number(last) else None, "numfmt": numfmt(W, sh, r, run[-1]),
+                             "headline": bool(RESULT_WORDS.search(lab or "")) and not is_err,
+                             "hidden": W.wb[sh].sheet_state != "visible", "block": runs.index(run)})
+    # visible tabs first, hidden scratch tabs last; the first (base) block before alternatives
+    ends.sort(key=lambda d: (not d["headline"], d["hidden"], roles[d["tab"]] != "output",
+                             d["block"], W.sheets.index(d["tab"]), d["row"]))
     return picked, ends
 
 
@@ -357,6 +430,18 @@ def risks(W, tabs, loops, checks):
     if ext:
         out.append(("External links", "; ".join(f"{os.path.basename(k)} ({v} formulas)" for k, v in ext.items())
                     + ". Values come from other files and may be stale or broken if those files move."))
+    # formulas reading another file's copy of a tab this workbook also has: changes here won't reach them
+    same = Counter((k[0], x.sheet, os.path.basename(x.external)) for k, refs in W.refs.items() for x in refs
+                   if x.external and x.sheet in W.sheets)
+    if same:
+        by = "; ".join(f"{tab}: {n} formula{'s' if n != 1 else ''} read {other} in {f}"
+                       for (tab, other, f), n in same.most_common(8))
+        out.insert(0, ("Reading another file's copy of a tab", by + ". This file has its own tab of the same name, "
+                       "so changes made here won't reach those formulas. Usually a copy-between-files mistake."))
+    if getattr(W, "show_objects", "all") in ("none", "placeholders"):
+        out.append(("Pictures and shapes hidden", "This workbook is set to hide objects (Excel's 'For objects, show: "
+                    "Nothing', usually an accidental Ctrl+6), so charts, pictures and buttons don't show. "
+                    "Press Ctrl+6 in Excel to show them."))
     hidden = [f"{n} ({tabs[n]['state']})" for n in W.sheets if tabs[n]["state"] != "visible"]
     if hidden:
         out.append(("Hidden tabs", ", ".join(hidden) + ". Unhide to see everything the model uses."))
@@ -425,7 +510,7 @@ def build(path, do_checks=True):
     edges, layers, roles, loops = flow(W, tabs, watchers)
     dep, from_tabs = W.dependents_count()
     from_tabs = defaultdict(set, {k: v - watchers for k, v in from_tabs.items() if v - watchers})
-    inputs = key_inputs(W, dep, from_tabs)
+    inputs = key_inputs(W, dep, from_tabs, roles)
     sw = switches(W, tabs, dep)
     picked, ends = key_outputs(W, roles, dep, from_tabs)
     checks = run_checks(path) if do_checks else {}
@@ -447,6 +532,9 @@ def build(path, do_checks=True):
                       reads_from=sorted({a for (a, b) in edges if b == n}),
                       feeds=sorted({b for (a, b) in edges if a == n})) for n in W.sheets],
         "edges": [{"from": a, "to": b, "formulas": k} for (a, b), k in edges.most_common()],
+        "external_edges": [{"file": f, "to": t, "formulas": k} for (f, t), k in Counter(
+            (os.path.basename(x.external), key[0]) for key, refs in W.refs.items()
+            for x in {(r.external, r.sheet): r for r in refs if r.external}.values()).most_common()],
         "loops": loops, "key_inputs": inputs[:60], "switches": sw,
         "outputs_picked_up": picked[:60], "end_results": ends[:80],
         "named_ranges": names, "risks": [{"what": a, "detail": b} for a, b in rk],

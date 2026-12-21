@@ -370,12 +370,20 @@ def analyse(path):
                 return True
             return SequenceMatcher(None, sx, sy).ratio() >= 0.6
 
-        # inconsistency pass
+        # inconsistency pass. Record which neighbour the cell was measured against and in
+        # which direction, so a suggested fix copies the right pattern.
+        def same(a, b):
+            return norms.get(a) is not None and norms.get(a) == norms.get(b)
+
         for (r, c), cell in cells.items():
             n = norms.get((r, c))
-            reason = None
-            for (a, b, counts) in (((r, c - 1), (r, c + 1), row_norm_counts[r]),
-                                   ((r - 1, c), (r + 1, c), col_norm_counts[c])):
+            reason, ref, axis = None, None, None
+            for (a, b, counts, ax) in (((r, c - 1), (r, c + 1), row_norm_counts[r], "row"),
+                                       ((r - 1, c), (r + 1, c), col_norm_counts[c], "column")):
+                # a cell that agrees with its neighbours the other way is part of that pattern
+                other = ((r - 1, c), (r + 1, c)) if ax == "row" else ((r, c - 1), (r, c + 1))
+                if n and any(norms.get(o) == n for o in other):
+                    continue
                 na, nb = norms.get(a), norms.get(b)
                 if na and nb and na == nb:
                     if n is None and isinstance(cell.value, (int, float)) and not isinstance(cell.value, bool):
@@ -383,16 +391,23 @@ def analyse(path):
                     elif n and n != na and counts[n] == 1 and rogue((r, c), a):
                         reason = f"neighbours read {cells[a].value}"
                     if reason:
+                        ref, axis = a, ax
                         break
             if reason is None and n:
-                # end of a row: previous two match each other, nothing to the right
+                # end of a row: previous two match each other, nothing to the right. A total
+                # of the row (SUM/SUBTOTAL) or a cell that agrees with the cells above or
+                # below is not a rogue.
                 p1, p2 = norms.get((r, c - 1)), norms.get((r, c - 2))
-                if p1 and p1 == p2 and n != p1 and (r, c + 1) not in norms \
+                total = re.match(r"^=\s*\+?(SUM|SUBTOTAL)\(", str(cell.value), re.I)
+                col_ok = norms.get((r - 1, c)) == n or norms.get((r + 1, c)) == n
+                if p1 and p1 == p2 and n != p1 and (r, c + 1) not in norms and not total and not col_ok \
                         and row_norm_counts[r][n] == 1 and rogue((r, c), (r, c - 1)):
                     reason = f"end of row; neighbours read {cells[(r, c - 1)].value}"
+                    ref, axis = (r, c - 1), "end of row"
             if reason:
                 d = info.setdefault((r, c), {"f": str(cell.value), "shape": f"value@{c}"})
                 d["cat"], d["why"] = "inconsistent", reason
+                d["ref_cell"], d["axis"] = f"{get_column_letter(ref[1])}{ref[0]}", axis
 
         # typed text that formulas point at directly, or that sits behind a dropdown,
         # is a driver (e.g. a scenario switch), not a label

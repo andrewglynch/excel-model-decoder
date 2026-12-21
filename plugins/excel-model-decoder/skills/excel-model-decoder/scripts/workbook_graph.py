@@ -143,13 +143,16 @@ class Workbook:
             self.iterative_calc = bool(re.search(r"<calcPr[^>]*iterate=\"(1|true)\"", wbxml))
             m = re.search(r"<calcPr[^>]*calcMode=\"(\w+)\"", wbxml)
             self.calc_mode = m.group(1) if m else "auto"
+            m = re.search(r"<workbookPr[^>]*showObjects=\"(\w+)\"", wbxml)
+            self.show_objects = m.group(1) if m else "all"
             # external link files: xl/externalLinks/_rels/externalLinkN.xml.rels
             for n in names:
                 m = re.match(r"xl/externalLinks/_rels/externalLink(\d+)\.xml\.rels$", n)
                 if m:
                     t = re.search(r'Target="([^"]+)"', z.read(n).decode("utf8", "ignore"))
                     if t:
-                        self.ext_files[m.group(1)] = t.group(1).replace("file:///", "")
+                        from urllib.parse import unquote as _uq
+                        self.ext_files[m.group(1)] = _uq(t.group(1).replace("file:///", ""))
 
     def _parse_dest(self, text, default_sheet=None):
         out = []

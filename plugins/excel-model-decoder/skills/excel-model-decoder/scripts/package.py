@@ -275,7 +275,7 @@ def ensure_selected(root):
             write(t, p)
 
 
-# ---- hyperlinks, pictures, notes ---------------------------------------------------
+# ---- hyperlinks and notes ---------------------------------------------------
 def add_hyperlinks(ws, links):
     """links: [(cell ref, location such as 'Inputs'!C7, tooltip)] - links inside the workbook."""
     if not links:
@@ -286,47 +286,6 @@ def add_hyperlinks(ws, links):
     for ref, loc, tip in links:
         e = etree.SubElement(hl, N + "hyperlink", ref=ref, location=loc, display=tip)
         e.set("tooltip", f"Go to {tip}")
-
-
-def add_picture(root, sheet_part_name, ws, png_path, row0, col0, w_px, h_px, name, descr):
-    """Anchor a PNG at (row0, col0) (0-based) at w_px x h_px. ws is the parsed <worksheet>."""
-    root = Path(root)
-    media = new_part(root, "xl/media", "image", "png")
-    (root / media).write_bytes(Path(png_path).read_bytes())
-    content_default(root, "png", "image/png")
-    drawing = new_part(root, "xl/drawings", "drawing", "xml")
-    XDR = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"
-    A = "http://schemas.openxmlformats.org/drawingml/2006/main"
-    emu = 9525
-    img_rid = add_rel(root, drawing, "image", "../media/" + PurePosixPath(media).name)
-    x = lambda t: "{%s}%s" % (XDR, t)  # noqa: E731
-    a = lambda t: "{%s}%s" % (A, t)    # noqa: E731
-    wsdr = etree.Element(x("wsDr"), nsmap={"xdr": XDR, "a": A, "r": RNS})
-    anc = etree.SubElement(wsdr, x("oneCellAnchor"))
-    fr = etree.SubElement(anc, x("from"))
-    for tag, val in (("col", col0), ("colOff", 0), ("row", row0), ("rowOff", 0)):
-        etree.SubElement(fr, x(tag)).text = str(val)
-    etree.SubElement(anc, x("ext"), cx=str(w_px * emu), cy=str(h_px * emu))
-    pic = etree.SubElement(anc, x("pic"))
-    nv = etree.SubElement(pic, x("nvPicPr"))
-    etree.SubElement(nv, x("cNvPr"), id="2", name=name, descr=descr)
-    cpp = etree.SubElement(nv, x("cNvPicPr"))
-    etree.SubElement(cpp, a("picLocks"), noChangeAspect="1")
-    bf = etree.SubElement(pic, x("blipFill"))
-    etree.SubElement(bf, a("blip")).set("{%s}embed" % RNS, img_rid)
-    etree.SubElement(etree.SubElement(bf, a("stretch")), a("fillRect"))
-    sp = etree.SubElement(pic, x("spPr"))
-    xf = etree.SubElement(sp, a("xfrm"))
-    etree.SubElement(xf, a("off"), x="0", y="0")
-    etree.SubElement(xf, a("ext"), cx=str(w_px * emu), cy=str(h_px * emu))
-    etree.SubElement(etree.SubElement(sp, a("prstGeom"), prst="rect"), a("avLst"))
-    etree.SubElement(anc, x("clientData"))
-    etree.ElementTree(wsdr).write(str(root / drawing), xml_declaration=True, encoding="UTF-8", standalone=True)
-    content_override(root, drawing, "application/vnd.openxmlformats-officedocument.drawing+xml")
-    rid = add_rel(root, sheet_part_name, "drawing", "../drawings/" + PurePosixPath(drawing).name)
-    d = etree.Element(N + "drawing")
-    d.set("{%s}id" % RNS, rid)
-    insert_ws_child(ws, d)
 
 
 VML_HEAD = """<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" \
@@ -477,3 +436,197 @@ def next_vml_idmap(root):
     while n in used:
         n += 1
     return n
+
+
+# ---- judgement files --------------------------------------------------------------
+def load_analysis(path, types=None, overrides=None):
+    """analysis.json with the judgement calls merged in.
+
+    types: tab_types as a small JSON file {"Tab": "input", ...}; overrides: {"Tab!C7":
+    "formula", ...}. Keeping these in their own small files saves loading and
+    rewriting a large analysis.json by hand. Either can also be set inside
+    analysis.json itself; the small files win.
+    """
+    import json
+    a = json.load(open(path))
+    if types:
+        a["tab_types"].update(json.load(open(types)))
+    if overrides:
+        a.setdefault("overrides", {}).update(json.load(open(overrides)))
+    return a
+
+
+def effective_cat(a, sheet, coord):
+    """A cell's category after any override."""
+    d = a["sheets"][sheet]["cells"].get(coord)
+    o = a.get("overrides", {})
+    for key in (f"{sheet}!{coord}", f"{quote_sheet(sheet)}!{coord}"):
+        if key in o:
+            return o[key]
+    return d["cat"] if d else None
+
+
+def external_files(xlsx):
+    """{"1": "Old Forecast.xlsx", ...}: what each [n] in a formula points at."""
+    import zipfile
+    from urllib.parse import unquote
+    out = {}
+    with zipfile.ZipFile(xlsx) as z:
+        names = set(z.namelist())
+        wb = etree.fromstring(z.read("xl/workbook.xml"))
+        rels = etree.fromstring(z.read("xl/_rels/workbook.xml.rels"))
+        rmap = {r.get("Id"): r.get("Target") for r in rels}
+        refs = wb.find(N + "externalReferences")
+        for i, er in enumerate(refs if refs is not None else [], start=1):
+            tgt = rmap.get(er.get("{%s}id" % RNS), "")
+            part = tgt.lstrip("/") if tgt.startswith("/") else "xl/" + tgt
+            rp = str(PurePosixPath(part).parent / "_rels" / (PurePosixPath(part).name + ".rels"))
+            name = f"external file {i}"
+            if rp in names:
+                for r in etree.fromstring(z.read(rp)):
+                    if r.get("Type", "").endswith("externalLinkPath"):
+                        name = unquote(r.get("Target").replace("\\", "/").rsplit("/", 1)[-1])
+            out[str(i)] = name
+    return out
+
+
+# ---- the flow map as native shapes ---------------------------------------------------
+def add_shapes(root, sheet_part_name, ws, lay, x0_px, y0_px):
+    """Draw diagram.layout() on a sheet as Excel shapes, top-left at (x0_px, y0_px).
+    Boxes for tabs are links to the tab (hover shows the tooltip). ws is the parsed <worksheet>."""
+    root = Path(root)
+    XDR = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"
+    A = "http://schemas.openxmlformats.org/drawingml/2006/main"
+    x = lambda t: "{%s}%s" % (XDR, t)  # noqa: E731
+    a = lambda t: "{%s}%s" % (A, t)    # noqa: E731
+    E = 9525                                                  # EMU per pixel
+    drawing = new_part(root, "xl/drawings", "drawing", "xml")
+    wsdr = etree.Element(x("wsDr"), nsmap={"xdr": XDR, "a": A, "r": RNS})
+    ids = iter(range(2, 100000))
+
+    def anchor(px, py, w, h):
+        an = etree.SubElement(wsdr, x("absoluteAnchor"))
+        etree.SubElement(an, x("pos"), x=str(int((x0_px + px) * E)), y=str(int((y0_px + py) * E)))
+        etree.SubElement(an, x("ext"), cx=str(max(1, int(w * E))), cy=str(max(1, int(h * E))))
+        return an
+
+    def shape(an, name, link=None, tip=None):
+        sp = etree.SubElement(an, x("sp"), macro="", textlink="")
+        nv = etree.SubElement(sp, x("nvSpPr"))
+        c = etree.SubElement(nv, x("cNvPr"), id=str(next(ids)), name=name)
+        if link:
+            rid = add_rel(root, drawing, "hyperlink", "#" + quote_sheet(link) + "!A1")
+            # in-workbook link on a shape: Excel stores it as an "external" target starting with #
+            _mark_external(root, drawing, rid)
+            h = etree.SubElement(c, a("hlinkClick"))
+            h.set("{%s}id" % RNS, rid)
+            if tip:
+                h.set("tooltip", tip)
+        elif tip:
+            c.set("descr", tip)
+        etree.SubElement(nv, x("cNvSpPr"))
+        return sp
+
+    def line_props(sppr, colour, w_pt, dash, arrow=False, fill=None):
+        if fill:
+            etree.SubElement(etree.SubElement(sppr, a("solidFill")), a("srgbClr"), val=fill)
+        else:
+            etree.SubElement(sppr, a("noFill"))
+        ln = etree.SubElement(sppr, a("ln"), w=str(int(w_pt * 12700)))
+        if colour:
+            etree.SubElement(etree.SubElement(ln, a("solidFill")), a("srgbClr"), val=colour)
+            if dash:
+                etree.SubElement(ln, a("prstDash"), val="dash")
+        else:
+            etree.SubElement(ln, a("noFill"))
+        if arrow:
+            etree.SubElement(ln, a("tailEnd"), type="triangle", w="med", len="med")
+
+    def text(sp, paras, anchor_="ctr", algn="ctr"):
+        tb = etree.SubElement(sp, x("txBody"))
+        etree.SubElement(tb, a("bodyPr"), wrap="square", lIns="45720", tIns="18288", rIns="45720", bIns="18288",
+                         anchor=anchor_, rtlCol="0")
+        etree.SubElement(tb, a("lstStyle"))
+        for t, size, bold, colour in paras:
+            p = etree.SubElement(tb, a("p"))
+            etree.SubElement(p, a("pPr"), algn=algn)
+            r = etree.SubElement(p, a("r"))
+            rp = etree.SubElement(r, a("rPr"), lang="en-GB", sz=str(size * 100), b="1" if bold else "0")
+            etree.SubElement(etree.SubElement(rp, a("solidFill")), a("srgbClr"), val=colour)
+            etree.SubElement(rp, a("latin"), typeface="+mn-lt")    # the workbook's own body font
+            etree.SubElement(r, a("t")).text = t
+
+    def xfrm(sppr, w, h):
+        xf = etree.SubElement(sppr, a("xfrm"))
+        etree.SubElement(xf, a("off"), x="0", y="0")
+        etree.SubElement(xf, a("ext"), cx=str(max(1, int(w * E))), cy=str(max(1, int(h * E))))
+
+    # lines first, so boxes sit on top
+    for i, ln in enumerate(lay["lines"]):
+        xs, ys = [p[0] for p in ln["pts"]], [p[1] for p in ln["pts"]]
+        bx, by = min(xs), min(ys)
+        w, h = max(xs) - bx, max(ys) - by
+        an = anchor(bx, by, w, h)
+        sp = shape(an, f"Link {i + 1}")
+        sppr = etree.SubElement(sp, x("spPr"))
+        xfrm(sppr, w, h)
+        cg = etree.SubElement(sppr, a("custGeom"))
+        for tag in ("avLst", "gdLst", "ahLst", "cxnLst"):
+            etree.SubElement(cg, a(tag))
+        etree.SubElement(cg, a("rect"), l="0", t="0", r="r", b="b")
+        pl = etree.SubElement(cg, a("pathLst"))
+        path = etree.SubElement(pl, a("path"), w=str(max(1, int(w * E))), h=str(max(1, int(h * E))), fill="none")
+        for j, (px, py) in enumerate(ln["pts"]):
+            step = etree.SubElement(path, a("moveTo" if j == 0 else "lnTo"))
+            etree.SubElement(step, a("pt"), x=str(int((px - bx) * E)), y=str(int((py - by) * E)))
+        line_props(sppr, "7F7F7F", ln["w"], ln["dash"], arrow=True)
+        etree.SubElement(an, x("clientData"))
+
+    from diagram import BOX_W, BOX_H
+    for b in lay["boxes"]:
+        an = anchor(b["x"], b["y"], BOX_W, BOX_H)
+        sp = shape(an, b["name"], b["link"], b["tip"])
+        sppr = etree.SubElement(sp, x("spPr"))
+        xfrm(sppr, BOX_W, BOX_H)
+        etree.SubElement(etree.SubElement(sppr, a("prstGeom"), prst="rect"), a("avLst"))
+        line_props(sppr, "595959", 1.0, b["dash"], fill=b["fill"])
+        col = "FFFFFF" if b["white"] else "000000"
+        text(sp, [(b["name"], 10, True, col), (b["sub"], 8, False, col)])
+        etree.SubElement(an, x("clientData"))
+
+    for hx, hy, label in lay["heads"]:
+        an = anchor(hx, hy, BOX_W, 20)
+        sp = shape(an, label)
+        sppr = etree.SubElement(sp, x("spPr"))
+        xfrm(sppr, BOX_W, 20)
+        etree.SubElement(etree.SubElement(sppr, a("prstGeom"), prst="rect"), a("avLst"))
+        line_props(sppr, None, 0, False)
+        text(sp, [(label, 9, True, "595959")], anchor_="b", algn="l")
+        etree.SubElement(an, x("clientData"))
+
+    etree.ElementTree(wsdr).write(str(root / drawing), xml_declaration=True, encoding="UTF-8", standalone=True)
+    content_override(root, drawing, "application/vnd.openxmlformats-officedocument.drawing+xml")
+    rid = add_rel(root, sheet_part_name, "drawing", "../drawings/" + PurePosixPath(drawing).name)
+    d = etree.Element(N + "drawing")
+    d.set("{%s}id" % RNS, rid)
+    insert_ws_child(ws, d)
+
+
+def _mark_external(root, part, rid):
+    t = read_rels(root, part)
+    for r in t.getroot():
+        if r.get("Id") == rid:
+            r.set("TargetMode", "External")
+    write(t, rels_path(root, part))
+
+
+def show_objects(root):
+    """Switch off Excel's per-workbook 'hide all objects' setting (Ctrl+6). Returns True if it was on."""
+    p = Path(root) / "xl/workbook.xml"
+    t = parse(p)
+    pr = t.getroot().find(N + "workbookPr")
+    if pr is not None and pr.get("showObjects") in ("none", "placeholders"):
+        del pr.attrib["showObjects"]
+        write(t, p)
+        return True
+    return False

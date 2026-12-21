@@ -13,6 +13,11 @@ writes the fresh results back into a copy of the ORIGINAL file. Only the saved
 values change: formatting, formulas, charts and everything else are as they
 were (LibreOffice's own re-save is thrown away).
 
+Older LibreOffice versions can't calculate some newer Excel functions (XLOOKUP,
+LET and dynamic arrays before 24.8; LAMBDA in any version). Where LibreOffice
+returns an error for a cell that Excel had saved a proper result for, the
+saved result is kept, and the run says how many cells that affected.
+
 Needs LibreOffice (soffice) on the path.
 """
 import shutil
@@ -27,12 +32,30 @@ import package as PK  # noqa: E402
 from package import N  # noqa: E402
 
 import datetime as dt  # noqa: E402
+import re  # noqa: E402
 
 import openpyxl  # noqa: E402
 from lxml import etree  # noqa: E402
 from openpyxl.utils.datetime import to_excel  # noqa: E402
 
+NEWER = {"XLOOKUP": (24, 8), "XMATCH": (24, 8), "LET": (24, 8), "FILTER": (24, 8), "SORT": (24, 8),
+         "SORTBY": (24, 8), "UNIQUE": (24, 8), "SEQUENCE": (24, 8), "RANDARRAY": (24, 8),
+         "LAMBDA": (99, 0), "MAP": (99, 0), "REDUCE": (99, 0), "SCAN": (99, 0), "BYROW": (99, 0),
+         "BYCOL": (99, 0), "MAKEARRAY": (99, 0), "VSTACK": (99, 0), "HSTACK": (99, 0), "TAKE": (99, 0),
+         "DROP": (99, 0), "CHOOSECOLS": (99, 0), "CHOOSEROWS": (99, 0), "TEXTSPLIT": (99, 0),
+         "TEXTBEFORE": (99, 0), "TEXTAFTER": (99, 0), "TOCOL": (99, 0), "TOROW": (99, 0), "WRAPROWS": (99, 0),
+         "WRAPCOLS": (99, 0), "EXPAND": (99, 0)}
+
 ERRORS = {"#NULL", "#DIV", "#VALUE", "#REF", "#NAME", "#NUM", "#N/A", "#GETTING_DATA", "#SPILL", "#CALC"}
+
+
+def lo_version():
+    try:
+        r = subprocess.run(["soffice", "--version"], capture_output=True, text=True, timeout=60)
+        m = re.search(r"(\d+)\.(\d+)", r.stdout)
+        return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+    except Exception:
+        return (0, 0)
 
 
 def recalc(src, out):
@@ -40,11 +63,17 @@ def recalc(src, out):
     with zipfile.ZipFile(src) as z:
         names = [i.filename for i in z.infolist()]
         z.extractall(work / "x")
+    ver = lo_version()
+    unsupported = set()
     for _, part, _, _ in PK.sheet_list(work / "x"):
         p = work / "x" / part
         t = PK.parse(p)
         for c in t.getroot().iter(N + "c"):
-            if c.find(N + "f") is not None:
+            f = c.find(N + "f")
+            if f is not None:
+                for fn in re.findall(r"_XLFN\.(?:_XLWS\.)?([A-Z.]+)\(", (f.text or "").upper()):
+                    if fn in NEWER and ver < NEWER[fn]:
+                        unsupported.add(fn)
                 v = c.find(N + "v")
                 if v is not None:
                     c.remove(v)
@@ -62,7 +91,7 @@ def recalc(src, out):
     # write the fresh results into the original's XML (cached <v> only)
     with zipfile.ZipFile(src) as z:
         z.extractall(work / "y")
-    n_set = 0
+    n_set, kept = 0, 0
     for name, part, _, _ in PK.sheet_list(work / "y"):
         if name not in fresh.sheetnames:
             continue
@@ -74,9 +103,14 @@ def recalc(src, out):
                 continue
             v = vals[c.get("r")].value
             old = c.find(N + "v")
+            old_t = c.get("t")
+            new_err = isinstance(v, str) and v.startswith("#") and v.rstrip("!?/0").upper() in ERRORS
+            if new_err and old is not None and old_t != "e":
+                kept += 1          # LibreOffice couldn't work it out; keep Excel's saved result
+                continue
             if old is not None:
                 c.remove(old)
-            if c.get("t") is not None:
+            if old_t is not None:
                 del c.attrib["t"]
             if v is None:
                 continue
@@ -100,9 +134,15 @@ def recalc(src, out):
         for n in names:
             z.write(work / "y" / n, n)
     shutil.rmtree(work)
-    return n_set
+    return n_set, kept, sorted(unsupported), ver
 
 
 if __name__ == "__main__":
-    n = recalc(sys.argv[1], sys.argv[2])
+    n, kept, unsupported, ver = recalc(sys.argv[1], sys.argv[2])
     print(f"{sys.argv[2]}: {n} formula results refreshed")
+    if unsupported:
+        print(f"Warning: LibreOffice {ver[0]}.{ver[1]} can't calculate {', '.join(unsupported)}. ", end="")
+    if kept:
+        print(f"{kept} cells came out as errors in LibreOffice but had a proper result saved by Excel; "
+              "the saved result was kept. Anything that depends on them may be out of date until Excel "
+              "recalculates (it will on open).")
