@@ -28,7 +28,7 @@ import palette as P  # noqa: E402
 BOX_W, BOX_H = 170, 46                   # px
 COL_GAP, ROW_GAP = 64, 20
 HEAD_H, LANE = 22, 7
-MAX_LINKS, MAX_EXT_LINKS = 15, 10
+MAX_LINKS, MAX_EXT_LINKS = 12, 8
 ROLE_TO_TYPE = {"input": "input", "source calculation": "calculation", "calculation": "calculation",
                 "output": "output", "standalone": None, "checks": "control"}
 TYPE_WORD = {"input": "Input", "calculation": "Calculation", "output": "Output", "control": "Checks and admin",
@@ -64,7 +64,10 @@ def layout(m, tab_types=None):
     tt = tab_types or {}
     tabs = {t["name"]: t for t in m["tabs"] if t["role"] != "divider" and tt.get(t["name"]) != "divider"}
     kind = {n: tt.get(n) or ROLE_TO_TYPE.get(t["role"]) for n, t in tabs.items()}
-    admin = {n for n in tabs if kind[n] == "control"}
+    # checks and admin tabs, and hidden tabs that feed nothing (old working), stay out of the flow
+    feeds_out = {e["from"] for e in m["edges"]}
+    admin = {n for n in tabs if kind[n] == "control"
+             or (tabs[n]["state"] != "visible" and n not in feeds_out)}
     edges = [e for e in m["edges"] if e["from"] in tabs and e["to"] in tabs
              and e["from"] not in admin and e["to"] not in admin]
     ext_edges = [e for e in m.get("external_edges", []) if e["to"] in tabs and e["to"] not in admin]

@@ -159,7 +159,7 @@ with zipfile.ZipFile(src) as z, zipfile.ZipFile(mid, "w", zipfile.ZIP_DEFLATED) 
         o.writestr(i, data)
 import recalc
 recalc.recalc(mid, T / "mid2.xlsx")
-# switch objects off (Ctrl+6) as in the BFY model (M10), and give XLOOKUP the result Excel would have saved
+# switch objects off (Ctrl+6) as found in a real model, and give XLOOKUP the result Excel would have saved
 out = D / "Plan test.xlsx"
 with zipfile.ZipFile(T / "mid2.xlsx") as z, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as o:
     for i in z.infolist():

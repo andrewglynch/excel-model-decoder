@@ -630,3 +630,81 @@ def show_objects(root):
         write(t, p)
         return True
     return False
+
+
+def external_cache(xlsx):
+    """{"1": {"file": name, "sheets": {tab: {"A1": value, ...}}}}: the values Excel saved for
+    each linked file, keyed by the [n] that formulas use. Values are floats or text."""
+    import zipfile
+    from urllib.parse import unquote
+    out = {}
+    with zipfile.ZipFile(xlsx) as z:
+        names = set(z.namelist())
+        wb = etree.fromstring(z.read("xl/workbook.xml"))
+        rels = etree.fromstring(z.read("xl/_rels/workbook.xml.rels"))
+        rmap = {r.get("Id"): r.get("Target") for r in rels}
+        refs = wb.find(N + "externalReferences")
+        for i, er in enumerate(refs if refs is not None else [], start=1):
+            tgt = rmap.get(er.get("{%s}id" % RNS), "")
+            part = tgt.lstrip("/") if tgt.startswith("/") else "xl/" + tgt
+            if part not in names:
+                continue
+            x = etree.fromstring(z.read(part))
+            sheets = [s.get("val") for s in x.iter(N + "sheetName")]
+            data = {}
+            for sd in x.iter(N + "sheetData"):
+                k = int(sd.get("sheetId"))
+                if k >= len(sheets):
+                    continue
+                cells = {}
+                for c in sd.iter(N + "cell"):
+                    v = c.find(N + "v")
+                    if v is None or v.text is None:
+                        continue
+                    try:
+                        cells[c.get("r")] = float(v.text) if c.get("t") not in ("s", "str", "e") else v.text
+                    except ValueError:
+                        cells[c.get("r")] = v.text
+                data[sheets[k]] = cells
+            rp = str(PurePosixPath(part).parent / "_rels" / (PurePosixPath(part).name + ".rels"))
+            fname, path = f"external file {i}", ""
+            if rp in names:
+                for r in etree.fromstring(z.read(rp)):
+                    if r.get("Type", "").endswith("externalLinkPath"):
+                        path = unquote(r.get("Target"))
+                        fname = path.replace("\\", "/").rsplit("/", 1)[-1]
+            out[str(i)] = {"file": fname, "path": path, "sheets": data}
+    return out
+
+
+def layout_match(cache_cells, ws_values):
+    """How well another file's cached copy of a tab lines up with this file's tab.
+    Returns (cells compared, cells matching at the same address, best row shift, matches at
+    that shift). Text and non-zero numbers are compared; zeros and blanks prove nothing."""
+    import re as _re
+    from openpyxl.utils import column_index_from_string
+    pts = []
+    for ref, v in cache_cells.items():
+        if v in (0, 0.0, "", None):
+            continue
+        m = _re.match(r"([A-Z]+)(\d+)", ref)
+        pts.append((int(m.group(2)), column_index_from_string(m.group(1)), v))
+    if not pts:
+        return 0, 0, 0, 0
+
+    def same(a, b):
+        if isinstance(a, float):
+            return isinstance(b, (int, float)) and not isinstance(b, bool) and abs(b - a) <= max(1e-6, abs(a) * 1e-6)
+        return isinstance(b, str) and b.strip() == str(a).strip()
+
+    def score(off):
+        return sum(1 for r, c, v in pts if r + off >= 1 and same(v, ws_values(r + off, c)))
+    here = score(0)
+    best, best_off = here, 0
+    if here < 0.8 * len(pts):
+        for off in range(-200, 201):
+            if off:
+                k = score(off)
+                if k > best:
+                    best, best_off = k, off
+    return len(pts), here, best_off, best

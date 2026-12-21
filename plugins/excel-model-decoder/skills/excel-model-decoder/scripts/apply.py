@@ -771,7 +771,7 @@ def write_legend_sheet(root, styles):
     return register_sheet(root, ws, LEGEND_TITLE, first=True)
 
 
-MAP_WIDTHS = [2.5, 40, 17, 15, 20, 22, 46]   # column A (spacer), then B:G
+MAP_WIDTHS = [2.5, 40, 24, 15, 20, 22, 46]   # column A (spacer), then B:G
 MAP_TABLE_WIDTH = len(MAP_WIDTHS) - 1         # header bars and row lines run B:G
 REF_SPLIT = re.compile(r"^(?:'((?:[^']|'')+)'|([^!:]+))!\$?([A-Z]+)\$?(\d+)(?::\$?([A-Z]+)\$?(\d+))?$")
 
@@ -814,13 +814,27 @@ TYPE_WORD = {"input": "Input", "calculation": "Calculation", "output": "Output",
              "divider": "Divider"}
 
 
-def build_map_rows(m, sheets, shapes=None, admin=(), types=None, start_here=(), objects_switched=False):
+def norm_ref(ref):
+    """'P&L'!$C$5 and P&L!C5 compare equal."""
+    m = REF_SPLIT.match(str(ref).strip())
+    if not m:
+        return str(ref)
+    sheet = (m.group(1) or m.group(2)).replace("''", "'")
+    return f"{sheet}!{m.group(3)}{m.group(4)}" + (f":{m.group(5)}{m.group(6)}" if m.group(5) else "")
+
+
+def build_map_rows(m, sheets, shapes=None, admin=(), types=None, story=None, objects_switched=False,
+                   lookup=None):
     """Rows for the Model map tab, from map_workbook.py's map.json. Shortest useful first:
     Start here, the flow map, where to change things, where the answers are, things to
     watch; the tab-by-tab table last.
     sheets: tab names in the workbook (for links). shapes: the flow map layout, if drawn.
     admin: control tabs (Checks and the like), left out of the results. types: confirmed
-    tab types. start_here: up to three lines Claude wrote."""
+    tab types. story: what Claude wrote (story.json): start_here, descriptions, key_inputs,
+    headlines; Claude's lists replace the inferred ones. lookup(ref): (value, number format)."""
+    story = story or {}
+    start_here = story.get("start_here") or []
+    descriptions = story.get("descriptions") or {}
     H, T = "header", "title"
     C = "#,##0"
     types = types or {}
@@ -864,23 +878,48 @@ def build_map_rows(m, sheets, shapes=None, admin=(), types=None, start_here=(), 
 
     section("Key inputs: change these to change the model")
     rows.append([("Input", H), ("Cell", H), ("Value", H), ("Formulas using it", H), ("Other tabs using it", H)])
-    for d in m["key_inputs"][:12]:
-        v, nf = _v(d, "value")
-        rows.append([(d["label"] or "-", None), (d["cell"], None, None, cell_link(d["cell"], sheets)),
-                     (v, None, nf), (d["used_by"], None, C),
-                     (", ".join(d["other_tabs"]) or "-", None, None, one_link(d["other_tabs"]))])
+    inferred = {norm_ref(d["cell"]): d for d in m["key_inputs"]}
+    if story.get("key_inputs"):
+        for item in story["key_inputs"][:15]:
+            d = inferred.get(norm_ref(item["cell"]), {})
+            v, nf = lookup(item["cell"]) if lookup else ("", None)
+            rows.append([(item.get("label") or d.get("label") or "-", None),
+                         (item["cell"], None, None, cell_link(item["cell"], sheets)), (v, None, nf),
+                         (d.get("used_by", ""), None, C),
+                         (", ".join(d.get("other_tabs", [])) or ("-" if d else ""), None, None,
+                          one_link(d.get("other_tabs", [])) if d else None)])
+    else:
+        for d in m["key_inputs"][:12]:
+            v, nf = _v(d, "value")
+            rows.append([(d["label"] or "-", None), (d["cell"], None, None, cell_link(d["cell"], sheets)),
+                         (v, None, nf), (d["used_by"], None, C),
+                         (", ".join(d["other_tabs"]) or "-", None, None, one_link(d["other_tabs"]))])
     rows.append([])
 
     section("Headline results: where the answers are")
     rows.append([("Result", H), ("Cell", H), ("Latest value", H), ("Tab", H)])
-    heads = [e for e in m["end_results"] if e["headline"] and e["tab"] not in admin][:12]
-    if not heads:      # nothing labelled like a headline: show what other tabs pick up instead
-        heads = [dict(d, cells=d["cell"], last_value=d["value"], tab=d["cell"].rsplit("!", 1)[0].strip("'"))
-                 for d in m["outputs_picked_up"][:8]]
-    for d in heads:
-        v, nf = _v(d, "last_value")
-        rows.append([(d["label"] or "-", None), (d["cells"], None, None, cell_link(d["cells"], sheets)),
-                     (v, None, nf), (d["tab"], None, None, tab_link(d["tab"], sheets))])
+    if story.get("headlines"):
+        for item in story["headlines"][:12]:
+            v, nf = lookup(item["cell"]) if lookup else ("", None)
+            tab = norm_ref(item["cell"]).rsplit("!", 1)[0]
+            rows.append([(item.get("label") or "-", None), (item["cell"], None, None, cell_link(item["cell"], sheets)),
+                         (v, None, nf), (tab, None, None, tab_link(tab, sheets))])
+    else:
+        heads, seen = [], set()
+        for e in m["end_results"]:
+            if not e["headline"] or e["tab"] in admin or (e["label"], e["last_value"]) in seen:
+                continue
+            seen.add((e["label"], e["last_value"]))
+            heads.append(e)
+        heads = heads[:12]
+        if not heads:      # nothing labelled like a headline: show what other tabs pick up instead
+            heads = [dict(d, cells=d["cell"], last_value=d["value"], tab=d["cell"].rsplit("!", 1)[0].strip("'"))
+                     for d in m["outputs_picked_up"][:8]]
+        for d in heads:
+            v, nf = _v(d, "last_value")
+            ref = d.get("cell") or d["cells"]
+            rows.append([(d["label"] or "-", None), (ref, None, None, cell_link(ref, sheets)),
+                         (v, None, nf), (d["tab"], None, None, tab_link(d["tab"], sheets))])
     rows.append([])
 
     section("Things to watch")
@@ -898,7 +937,7 @@ def build_map_rows(m, sheets, shapes=None, admin=(), types=None, start_here=(), 
     dividers = [t["name"] for t in m["tabs"] if t["role"] == "divider" or types.get(t["name"]) == "divider"]
     for t in sorted(tabs, key=lambda t: (t["name"] in admin, t["layer"])):
         name = t["name"] + (" (hidden)" if t["state"] != "visible" else "")
-        what = t["title"] or "; ".join(t["row_labels"][:4])
+        what = descriptions.get(t["name"]) or t["title"] or "; ".join(t["row_labels"][:4])
         kind = TYPE_WORD.get(types.get(t["name"]), t["role"].capitalize())
         rows.append([(name, None, None, tab_link(t["name"], sheets)),
                      ("-" if t["name"] in admin else t["layer"] + 1, None, "0"), (kind, None),
@@ -917,7 +956,7 @@ FIX_HOW = {"auto": "Automatic", "claude": "Claude, by hand", "you": "You"}
 
 def build_fixes_rows(fixes, sheets, total=None):
     """Rows for the Suggested fixes tab, from suggest_fixes.py's fixes.json (already ranked)."""
-    H, T = "header", "title"
+    H = "header"
     total = total or len(fixes)
     lead = ("Changes that would make this model easier to read and safer to use, most useful first. "
             "Nothing has been changed yet.")
@@ -927,28 +966,47 @@ def build_fixes_rows(fixes, sheets, total=None):
             [(lead, None)],
             [("To adopt fixes: pick Yes or No in the Adopt? column, save, upload the file to Claude "
               "and ask it to apply your suggested fixes. Anything left blank is skipped.", None)], []]
-    by_group = {}
+    # one ranked table, most useful first: easier to read than groups, and the IDs stay in order
+    rows.append([("ID", H), ("Adopt?", H), ("Where", H), ("Type", H), ("What's wrong", H),
+                 ("Suggested fix", H), ("Applied by", H), ("Spec (used by the skill)", H)])
+    first_data = len(rows) + 2
     for f in fixes:
-        by_group.setdefault(f.get("group", "Other"), []).append(f)
-    first_data = None
-    for gi, (group, lst) in enumerate(by_group.items(), start=1):
-        rows.append([(f"{gi}. {group}", T)])
-        rows.append([("ID", H), ("Adopt?", H), ("Where", H), ("Type", H), ("What's wrong", H),
-                     ("Suggested fix", H), ("Applied by", H), ("Spec (used by the skill)", H)])
-        for f in lst:
-            if first_data is None:
-                first_data = len(rows) + 2
-            where_link = cell_link(f["where"], sheets) or (tab_link(f["where"], sheets))
-            rows.append([(f["id"], None), (f.get("adopt", ""), "hardcoded"), (f["where"], None, None, where_link),
-                         (f["type_label"], None), (f["problem"], None), (f["fix"], None),
-                         (FIX_HOW.get(f["how"], f["how"]), None),
-                         (json.dumps(dict(f["spec"], type=f["type"], how=f["how"], key=f.get("key"))), None)])
-        rows.append([])
+        first_ref = re.split(r" and \d+ more", f["where"])[0]
+        where_link = cell_link(first_ref, sheets) or tab_link(first_ref, sheets)
+        rows.append([(f["id"], None), (f.get("adopt", ""), "hardcoded"), (f["where"], None, None, where_link),
+                     (f["type_label"], None), (f["problem"], None), (f["fix"], None),
+                     (FIX_HOW.get(f["how"], f["how"]), None),
+                     (json.dumps(dict(f["spec"], type=f["type"], how=f["how"], key=f.get("key"))), None)])
     return rows, first_data
 
 
+def make_lookup(src):
+    """lookup(ref) -> (value, number format) from the saved results, for cells Claude lists in
+    story.json. A range shows its first cell."""
+    import openpyxl
+    wb = openpyxl.load_workbook(src, data_only=True, read_only=True)
+
+    def lookup(ref):
+        m = REF_SPLIT.match(str(ref).strip())
+        if not m:
+            return "", None
+        sheet = (m.group(1) or m.group(2)).replace("''", "'")
+        if sheet not in wb.sheetnames:
+            return "", None
+        cell = wb[sheet][f"{m.group(3)}{m.group(4)}"]
+        v = cell.value
+        if isinstance(v, bool) or v is None:
+            return ("" if v is None else str(v)), None
+        if isinstance(v, (int, float)):
+            return _v({"raw": v, "numfmt": cell.number_format}, "raw")
+        if hasattr(v, "strftime"):
+            return v.strftime("%d %b %Y"), None
+        return str(v), None
+    return lookup
+
+
 def main(src, analysis, out, map_json=None, map_only=False, notes_json=None, fixes_json=None,
-         diagram=True, types_json=None, overrides_json=None, start_here=None, change_log=False,
+         diagram=True, types_json=None, overrides_json=None, story_json=None, change_log=False,
          fixes_limit=FIX_LIMIT):
     work = Path(tempfile.mkdtemp())
     with zipfile.ZipFile(src) as z:
@@ -989,9 +1047,11 @@ def main(src, analysis, out, map_json=None, map_only=False, notes_json=None, fix
             if PK.show_objects(work):          # Ctrl+6 would hide the map (and the user's own charts)
                 result["objects_switched_on"] = True
         admin = {n for n, t in types.items() if t == "control"}
-        lines = [x.strip() for x in open(start_here).read().splitlines() if x.strip()] if start_here else []
+        story = json.load(open(story_json)) if story_json else {}
+        lookup = make_lookup(src) if story.get("key_inputs") or story.get("headlines") else None
         part, result["map_tab"] = write_rows_sheet(
-            work, build_map_rows(m, sheets, lay, admin, types, lines, result.get("objects_switched_on", False)),
+            work, build_map_rows(m, sheets, lay, admin, types, story, result.get("objects_switched_on", False),
+                                 lookup),
             styles, "Model map", MAP_WIDTHS, position=pos if not map_only else None, first=map_only,
             table_width=MAP_TABLE_WIDTH, shapes=lay)
         extra.append(part)
@@ -1060,7 +1120,10 @@ if __name__ == "__main__":
     ap.add_argument("--no-diagram", action="store_true", help="leave the flow map off the Model map")
     ap.add_argument("--types", dest="types_json", help="types.json: tab types, if not set in analysis.json")
     ap.add_argument("--overrides", dest="overrides_json", help="overrides.json: category overrides")
-    ap.add_argument("--start-here", help="a text file with up to three lines for the top of the Model map")
+    ap.add_argument("--story", dest="story_json",
+                    help="story.json, what Claude writes for the Model map: start_here (up to three lines), "
+                         "descriptions (one line per tab), key_inputs and headlines ([{cell, label}]), which "
+                         "replace the inferred lists")
     ap.add_argument("--change-log", action="store_true", help="also add the Change log tab (off by default)")
     ap.add_argument("--fixes-limit", type=int, default=FIX_LIMIT,
                     help=f"how many suggested fixes to show (default {FIX_LIMIT}; 0 = all)")
@@ -1070,4 +1133,4 @@ if __name__ == "__main__":
     if not ns.map_only and not ns.analysis:
         sys.exit("analysis.json is required unless --map-only is used")
     main(ns.src, ns.analysis, ns.out, ns.map_json, ns.map_only, ns.notes_json, ns.fixes_json,
-         not ns.no_diagram, ns.types_json, ns.overrides_json, ns.start_here, ns.change_log, ns.fixes_limit)
+         not ns.no_diagram, ns.types_json, ns.overrides_json, ns.story_json, ns.change_log, ns.fixes_limit)

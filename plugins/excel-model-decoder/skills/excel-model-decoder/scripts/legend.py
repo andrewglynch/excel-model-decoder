@@ -43,8 +43,8 @@ _TAB_TEXT = [
 ]
 
 FOOTNOTES = [
-    "Figures shown in thousands or millions are scaled by number format only.",
-    "Formulas always work in the underlying units, and the unit is shown in the column header.",
+    "In these conventions, figures shown in thousands or millions are scaled by number format only:",
+    "formulas work in the underlying units, and the unit is shown in the column header.",
 ]
 
 COLUMN_WIDTHS = {"A": 2.5, "B": 18, "C": 34, "D": 70}

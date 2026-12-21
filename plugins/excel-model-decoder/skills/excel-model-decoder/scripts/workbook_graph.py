@@ -25,6 +25,7 @@ BLIND = {"INDIRECT", "OFFSET"}          # references built from text or offsets:
 LOOKUPS = {"VLOOKUP", "HLOOKUP", "XLOOKUP", "LOOKUP", "INDEX", "MATCH", "XMATCH", "SUMIFS",
            "SUMIF", "COUNTIFS", "COUNTIF", "AVERAGEIFS", "GETPIVOTDATA", "FILTER"}
 SMALL_RANGE = 60                         # ranges up to this many cells are expanded cell by cell
+TABLE_RANGE = 5000                       # ...and table-shaped ranges (lookup tables, SUM blocks) up to this
 ERRORS = ("#REF!", "#DIV/0!", "#N/A", "#VALUE!", "#NAME?", "#NUM!", "#NULL!", "#SPILL!", "#CALC!")
 
 
@@ -244,12 +245,20 @@ class Workbook:
         cell = self.cells.get(sheet, {}).get((r, c))
         return None if cell is None else cell.value
 
-    def row_label(self, sheet, r, c):
-        """Nearest text to the left on the same row (the row label)."""
+    def row_label(self, sheet, r, c, same_table=False):
+        """Nearest text to the left on the same row (the row label). With same_table, stop at
+        a gap of two or more empty columns: text beyond it belongs to another table."""
         cells = self.cells.get(sheet, {})
+        gap = 0
         for cc in range(c - 1, 0, -1):
             cell = cells.get((r, cc))
-            if cell is not None and isinstance(cell.value, str) and not formula_text(cell.value):
+            if cell is None or cell.value is None:
+                gap += 1
+                if same_table and gap >= 2:
+                    return ""
+                continue
+            gap = 0
+            if isinstance(cell.value, str) and not formula_text(cell.value):
                 return cell.value.strip()
         return ""
 
@@ -298,9 +307,16 @@ class Workbook:
     def col_label(self, sheet, r, c):
         """The column header above this cell: the nearest cell above that sits in a header row."""
         cells = self.cells.get(sheet, {})
-        for rr in range(r - 1, max(0, r - 80), -1):
+        empty = 0
+        for rr in range(r - 1, max(0, r - 120), -1):
             cell = cells.get((rr, c))
-            if cell is None or not self._header_row(sheet, rr):
+            if cell is None or cell.value is None:
+                empty += 1
+                if empty >= 3:          # three blank rows: anything above is another block
+                    return ""
+                continue
+            empty = 0
+            if not self._header_row(sheet, rr):
                 continue
             v = self.date_value(sheet, rr, c) if formula_text(cell.value) else cell.value
             if hasattr(v, "strftime"):
@@ -309,7 +325,15 @@ class Workbook:
         return ""
 
     def label(self, sheet, r, c):
-        rl, cl = self.row_label(sheet, r, c), self.col_label(sheet, r, c)
+        """Row label / column header. A header cell is labelled by the header above it only
+        (never "FY28-29 / FY26-27"); a row label from another table (across a gap of empty
+        columns) gives way to the column header."""
+        cl = self.col_label(sheet, r, c)
+        if self._header_row(sheet, r):
+            return cl
+        rl = self.row_label(sheet, r, c, same_table=True)
+        if not rl and not cl:
+            rl = self.row_label(sheet, r, c)
         return " / ".join(x for x in (rl, cl) if x)
 
     # ---- graph -------------------------------------------------------------------
@@ -323,19 +347,30 @@ class Workbook:
         return e
 
     def dependents_count(self):
-        """Counter[(sheet, r, c)] of formulas reading each cell (ranges up to SMALL_RANGE
-        cells expanded; bigger ranges counted separately in big_range_hits)."""
+        """Counter[(sheet, r, c)] of formulas reading each cell. Ranges up to SMALL_RANGE cells
+        are expanded cell by cell, and so are table-shaped ranges up to TABLE_RANGE cells
+        (a lookup table, a block a SUM reads), so a rate in a VLOOKUP table counts as used.
+        Whole columns and very large ranges are not expanded."""
         cnt, from_tabs = Counter(), defaultdict(set)
+        boxes, box_tabs = Counter(), defaultdict(set)
         for key, refs in self.refs.items():
             for x in refs:
                 if x.external or not x.box:
                     continue
-                if x.size <= SMALL_RANGE:
-                    for rr in range(x.box[0], x.box[2] + 1):
-                        for cc in range(x.box[1], x.box[3] + 1):
-                            cnt[(x.sheet, rr, cc)] += 1
-                            if key[0] != x.sheet:
-                                from_tabs[(x.sheet, rr, cc)].add(key[0])
+                boxes[(x.sheet, x.box)] += 1
+                if key[0] != x.sheet:
+                    box_tabs[(x.sheet, x.box)].add(key[0])
+        for (sheet, box), k in boxes.items():
+            rows, cols = box[2] - box[0] + 1, box[3] - box[1] + 1
+            size = rows * cols
+            if size > SMALL_RANGE and not (size <= TABLE_RANGE and rows <= 500 and cols <= 40):
+                continue
+            tabs = box_tabs.get((sheet, box), ())
+            for rr in range(box[0], box[2] + 1):
+                for cc in range(box[1], box[3] + 1):
+                    cnt[(sheet, rr, cc)] += k
+                    if tabs:
+                        from_tabs[(sheet, rr, cc)] |= tabs
         return cnt, from_tabs
 
     def dependents_of(self, sheet, r, c):

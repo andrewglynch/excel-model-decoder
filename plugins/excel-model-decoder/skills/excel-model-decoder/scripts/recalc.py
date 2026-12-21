@@ -35,6 +35,9 @@ import datetime as dt  # noqa: E402
 import re  # noqa: E402
 
 import openpyxl  # noqa: E402
+from collections import defaultdict  # noqa: E402
+from openpyxl.utils import column_index_from_string  # noqa: E402
+from openpyxl.utils.cell import coordinate_to_tuple  # noqa: E402
 from lxml import etree  # noqa: E402
 from openpyxl.utils.datetime import to_excel  # noqa: E402
 
@@ -65,7 +68,8 @@ def recalc(src, out):
         z.extractall(work / "x")
     ver = lo_version()
     unsupported = set()
-    for _, part, _, _ in PK.sheet_list(work / "x"):
+    cant_calc = defaultdict(set)           # sheet -> cells using a function LibreOffice can't calculate
+    for sname, part, _, _ in PK.sheet_list(work / "x"):
         p = work / "x" / part
         t = PK.parse(p)
         for c in t.getroot().iter(N + "c"):
@@ -74,6 +78,7 @@ def recalc(src, out):
                 for fn in re.findall(r"_XLFN\.(?:_XLWS\.)?([A-Z.]+)\(", (f.text or "").upper()):
                     if fn in NEWER and ver < NEWER[fn]:
                         unsupported.add(fn)
+                        cant_calc[sname].add(coordinate_to_tuple(c.get("r")))
                 v = c.find(N + "v")
                 if v is not None:
                     c.remove(v)
@@ -92,6 +97,7 @@ def recalc(src, out):
     with zipfile.ZipFile(src) as z:
         z.extractall(work / "y")
     n_set, kept = 0, 0
+    kept_cells = defaultdict(set)          # sheet -> {(row, col)} where Excel's result was kept
     for name, part, _, _ in PK.sheet_list(work / "y"):
         if name not in fresh.sheetnames:
             continue
@@ -107,6 +113,8 @@ def recalc(src, out):
             new_err = isinstance(v, str) and v.startswith("#") and v.rstrip("!?/0").upper() in ERRORS
             if new_err and old is not None and old_t != "e":
                 kept += 1          # LibreOffice couldn't work it out; keep Excel's saved result
+                rr, cc = coordinate_to_tuple(c.get("r"))
+                kept_cells[name].add((rr, cc))
                 continue
             if old is not None:
                 c.remove(old)
@@ -130,15 +138,65 @@ def recalc(src, out):
                 ve.text = str(v)
             n_set += 1
         PK.write(t, p)
+    for sh, cells_ in cant_calc.items():
+        kept_cells[sh] |= cells_
+    checks_flagged = mark_checks(work / "y", kept_cells) if kept_cells else 0
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
         for n in names:
             z.write(work / "y" / n, n)
     shutil.rmtree(work)
-    return n_set, kept, sorted(unsupported), ver
+    return n_set, kept, sorted(unsupported), ver, checks_flagged
+
+
+RANGE = re.compile(r"(?:'((?:[^']|'')+)'|([A-Za-z_][\w.]*))!\$?([A-Z]+)\$?(\d+)(?::\$?([A-Z]+)\$?(\d+))?")
+
+
+def mark_checks(root, kept_cells):
+    """On the Checks tab, a check whose range includes cells LibreOffice couldn't calculate
+    would show a wrong figure (it counts them as errors). Show "Recalculate in Excel" for
+    those checks, their status and the Overall line instead; Excel recalculates on open."""
+    flagged = 0
+    for name, part, _, _ in PK.sheet_list(root):
+        if name != "Checks" or PK.cell_text(root, part, "B2") != "Checks":
+            continue
+        p = root / part
+        t = PK.parse(p)
+        cells = {c.get("r"): c for c in t.getroot().iter(N + "c")}
+        hit_rows = set()
+        for ref, c in cells.items():
+            f = c.find(N + "f")
+            if f is None or not ref.startswith("C"):
+                continue
+            for m in RANGE.finditer(f.text or ""):
+                sheet = (m.group(1) or m.group(2)).replace("''", "'")
+                r1, c1 = int(m.group(4)), column_index_from_string(m.group(3))
+                r2 = int(m.group(6)) if m.group(6) else r1
+                c2 = column_index_from_string(m.group(5)) if m.group(5) else c1
+                if any(r1 <= r <= r2 and c1 <= cc <= c2 for r, cc in kept_cells.get(sheet, ())):
+                    hit_rows.add(coordinate_to_tuple(ref)[0])
+                    break
+        for r in hit_rows:
+            for col in ("C", "D"):
+                c = cells.get(f"{col}{r}")
+                if c is not None:
+                    _set_text(c, "Recalculate in Excel")
+            flagged += 1
+        if hit_rows and cells.get("C4") is not None:
+            _set_text(cells["C4"], "Recalculate in Excel")
+        PK.write(t, p)
+    return flagged
+
+
+def _set_text(c, text):
+    v = c.find(N + "v")
+    if v is None:
+        v = etree.SubElement(c, N + "v")
+    v.text = text
+    c.set("t", "str")
 
 
 if __name__ == "__main__":
-    n, kept, unsupported, ver = recalc(sys.argv[1], sys.argv[2])
+    n, kept, unsupported, ver, flagged = recalc(sys.argv[1], sys.argv[2])
     print(f"{sys.argv[2]}: {n} formula results refreshed")
     if unsupported:
         print(f"Warning: LibreOffice {ver[0]}.{ver[1]} can't calculate {', '.join(unsupported)}. ", end="")
@@ -146,3 +204,7 @@ if __name__ == "__main__":
         print(f"{kept} cells came out as errors in LibreOffice but had a proper result saved by Excel; "
               "the saved result was kept. Anything that depends on them may be out of date until Excel "
               "recalculates (it will on open).")
+    if flagged:
+        print(f"On the Checks tab, {flagged} check{'s' if flagged != 1 else ''} read those cells, so "
+              f"{'they show' if flagged != 1 else 'it shows'} 'Recalculate in Excel' instead of a figure "
+              "LibreOffice would get wrong. Tell the user to open the file in Excel to see the real result.")

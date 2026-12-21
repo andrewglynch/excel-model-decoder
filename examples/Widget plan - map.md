@@ -43,7 +43,7 @@ flowchart LR
     classDef output fill:#C1F0C8,stroke:#595959,color:#000
     classDef standalone fill:#FFFFFF,stroke:#595959,color:#000
     classDef divider fill:#A02B93,stroke:#595959,color:#000
-    classDef checks fill:#000000,stroke:#595959,color:#000
+    classDef checks fill:#000000,stroke:#595959,color:#fff
     class T0 standalone
     class T1 divider
     class T2 input
@@ -89,11 +89,11 @@ flowchart LR
 
 | Cells | Label | Last value | Looks like a headline |
 |---|---|---|---|
-| Summary!C5 | Revenue | 766,869.60 | yes |
-| Summary!C6 | Total costs | 804,686.96 | yes |
-| Summary!C7 | Profit after tax | -28,363.02 | yes |
-| Summary!C8 | Closing customers | 1,661.08 | yes |
-| Summary!C9 | Margin | -3.7% | yes |
+| Summary!C5 | Revenue (Year 1) | 766,869.60 | yes |
+| Summary!C6 | Total costs (Year 1) | 804,686.96 | yes |
+| Summary!C7 | Profit after tax (Year 1) | -28,363.02 | yes |
+| Summary!C8 | Closing customers (Year 1) | 1,661.08 | yes |
+| Summary!C9 | Margin (Year 1) | -3.7% | yes |
 
 ## Named ranges
 

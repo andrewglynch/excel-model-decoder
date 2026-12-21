@@ -19,6 +19,14 @@ Everything is read-only on the original. Outputs are always new files.
 
 Requirements: Python 3 with `openpyxl` and `lxml`. LibreOffice (`soffice`) for refreshing saved results after fixes (`recalc.py`) and for previews; optional.
 
+> **Minimum path** (details in sections 1 to 4):
+> 1. `map_workbook.py` the workbook, look at its tabs, brief the user.
+> 2. `analyse.py`, then write **types.json** (every tab's type) and, if needed, **overrides.json**.
+> 3. Write **story.json** (Start here, tab descriptions, key inputs, headline results) and **notes.json** (a plain-English trace per headline result).
+> 4. `suggest_fixes.py`, then review the top 10 in fixes.json.
+> 5. `apply.py` with `--types --map --story --notes --fixes`, privacy check, deliver.
+> 6. When the user comes back with fixes picked: `fix.py`, `recalc.py`, then decode the fixed copy again.
+
 **Before starting:** workbooks often hold confidential or client data. If the file looks like it might, check the user is comfortable sharing it before going further.
 
 ---
@@ -129,13 +137,20 @@ Workbook: gridlines off on every tab.
    Prints per-tab counts. analysis.json can be large on a big model; read it with a short script rather than loading it into the conversation.
 
 2. Make the judgement calls (the part a script can't do), in two small files rather than by editing analysis.json:
-   - **`/home/claude/types.json`**: every tab's type, `{"Inputs": "input", "Calc": "calculation", ...}`, one of `input`, `calculation`, `output`, `divider` or `control`. Look at what each tab does, not its name. The map's inferred roles are a good starting point. Hidden tabs get typed too; a Checks tab is `control`.
+   - **`/home/claude/types.json`**: every tab's type, `{"Inputs": "input", "Calc": "calculation", ...}`, one of `input`, `calculation`, `output`, `divider` or `control`. Look at what each tab does, not its name. The map's inferred roles are a good starting point, but an input data tab that contains formulas (a staff list, a planned-hires sheet) is still `input`. Hidden tabs get typed too: a hidden tab nothing reads is `calculation` (old working or an unused output), so it's treated as an archive candidate rather than reviewed fix by fix. A Checks tab is `control`.
    - **`/home/claude/overrides.json`** (if needed): `{"Calc!C7": "formula"}` to change a cell's category. Use it to veto an output painted green that isn't a genuine headline result, and to clear obvious false positives in the red (inconsistent) and pink (buried) flags. Overrides change the colour *and* the suggested fixes.
    - Cells marked `output_candidate: "strong"` (a SUM-type total at the edge of a block, picked up by another tab) are painted green by default; `weak` candidates stay orange or grey. On output tabs, formula and link cells that nothing else references become white (final display).
    - **Sanity-check flags.** Genuine inconsistencies look like an extra `+1`, a `*1.05` in one cell, a reference to an external file where neighbours use an internal tab, or a typed number in a block of formulas. Each flag records which neighbour it was measured against (`ref_cell`) and which way (`axis`: row, column or end of row).
 
-3. Write the words only you can write (recommended):
-   - **`/home/claude/start.txt`**: three short lines for the top of the Model map. What the model does; the one or two places to change it; where the answer is. Plain English, cell addresses where useful. This is the first thing the user reads, so make it count.
+3. Write the words only you can write (recommended; on a large or messy model, essential):
+   - **`/home/claude/story.json`**: what the Model map says, in your words. The inferred lists are a starting point; on a real model they need a human eye, and yours replace them.
+     ```json
+     {"start_here": ["A one-year headcount plan: ...", "To change it: the revenue targets on P&L (C5:D5) and ...", "The answer: EBITDA on P&L (E19), base case; the stretch case is on ..."],
+      "descriptions": {"Payroll": "Monthly payroll cost per person", "Inputs": "Rates and assumptions"},
+      "key_inputs": [{"cell": "'P&L'!C5", "label": "Revenue target, Retail"}],
+      "headlines": [{"cell": "'P&L'!E19", "label": "EBITDA, base case (total)"}]}
+     ```
+     `start_here`: three short lines, what the model does, where to change it, where the answer is. It's the first thing the user reads, so make it count. `descriptions`: one line per tab for "What it holds" (the inferred one is just the first text on the tab). `key_inputs` and `headlines`: the cells that really matter, five to ten of each, as single cells, each with a label that describes that exact cell (its column too: "Gross margin, Retail", not "Gross margin" against a total). Values are read from the file. Start from map.json's lists, but check each one: the inferred labels and values can be wrong on side-by-side blocks, monthly rows and gappy layouts.
    - **`/home/claude/notes.json`**: a plain-English trace for each headline result (the headline `end_results` in map.json, usually 3 to 6 cells), e.g. `{"Summary!C7": "Profit after tax for year one: the 12-month total from Calc!O12. Revenue (customers x price, Inputs!C7) less staff and other costs, less tax at 25% (Inputs!C10)."}`. One to three sentences each, naming the input cells that drive it, as in "When explaining a trace" above. They become Excel notes on those cells (hover to read). Tabs that already have notes are skipped and reported, so the user's own notes are never touched.
 
 4. Suggest fixes (recommended):
@@ -144,32 +159,32 @@ Workbook: gridlines off on every tab.
        /home/claude/fixes.json --types /home/claude/types.json [--overrides /home/claude/overrides.json] [--target "Inputs"]
    ```
    Ranks every fix by impact (F01 is the most useful) and prints the tab that numbers moved out of formulas will go to: an input tab named like "Inputs" or "Assumptions", else the first input tab. Use `--target` if that's wrong, and say which tab in your report. What it looks for:
-   - formulas reading another file's copy of a tab this workbook also has (repoint them here)
-   - formulas out of step with their neighbours, fixed by copying the pattern from the neighbour they were measured against; anything without a clean pattern either side goes to "Claude, by hand", and a fix that would change nothing is never offered
-   - numbers typed inside formulas, one fix per formula pattern with all its numbers (the same assumption copied down a column is one fix, not one per row)
+   - formulas reading another file's copy of a tab this workbook also has, one fix per file and tab. The script compares the values Excel saved from the other file with this file's tab: if they line up (80%+ match at the same cells) it offers an automatic repoint, with the match rate in the text; if not, it says how badly they differ (and any row shift it found) and hands it to "Claude, by hand". Never repoint one that doesn't line up.
+   - formulas out of step with their neighbours, fixed by copying the pattern from the neighbour they were measured against; the same fix on several cells, or on parallel tabs (a Stretch copy), is one fix. Anything without a clean pattern goes to "Claude, by hand"; a fix that would change nothing, or a "pattern" with no cell references (`=1-1`), is never offered
+   - numbers typed inside formulas: one fix per assumption, across formula variants (`x*0.96` and `0.96*x`) and across parallel tabs. Calendar and time constants (12, 365, 220 working days, 8 hours) are one low-priority fix for the whole model.
    - unit conversions (`/1000`, `/1000000`), fixed with a number format, not an input cell
    - hidden tabs the model reads (unhide) and hidden tabs nothing reads (a single "delete or archive" suggestion; their own formulas aren't reviewed)
    - checks: no error values (it says how many there are now, so the user isn't surprised when it fails), each dropdown switch holding a valid option
    - INDIRECT/OFFSET, very long formulas, external links
 
    Then review fixes.json, **starting with the top 10, which is what the user sees**:
-   - **Rename every number's `label`** in `spec.numbers` to plain English ("Months in a year", "Employer NI rate"). The default ("Payroll - 0.15") is a placeholder.
+   - **Rename every number's `label`** in `spec.numbers` to plain English ("Employer NI rate"), at least in the top 10. Defaults come from a column header or a neutral "0.15 (Staff list, column O)", never from one row's label, which can be a person's name; any default left in is safe to land in the file, but a real name reads better.
    - **Check each rogue-formula fix**: read the flagged cell and the pattern it would get. A typed number in a block of formulas is often a deliberate actual or override; leave the fix in (the text tells the user to say No if so), but drop anything you can see is a different calculation.
-   - **Check each repoint fix** before suggesting it: the internal tab must be laid out like the other file's copy (look at the row and column labels around the cells the formulas read). If it isn't, drop the fix and explain in your report.
+   - **Repoint fixes are checked by the script** against the saved values. For the "Claude, by hand" ones it couldn't confirm, look at the row and column labels around the cells the formulas read before doing anything; a row shift means the formulas need rewriting, not repointing.
    - **Add model-specific checks** the script can't see, as `add_check` entries: totals that should tie across tabs, a balance sheet that should balance. Each is a name and a formula that should come to 0, e.g. `{"type": "add_check", "how": "auto", "where": "Checks", "problem": "...", "fix": "...", "score": 90, "spec": {"name": "Summary total costs = staff + other costs", "formula": "Summary!$C$6-(Calc!$O$8+Calc!$O$9)"}}`. Use absolute references, and check it really is 0 now.
    - **Add readability suggestions** only you can see, as `manual` entries with `"how": "claude"` or `"you"`: units missing from headers, an unlabelled row, a tab doing two jobs. Few and concrete.
-   - **Drop** anything not worth the user's time. Then re-sort by `score`, renumber F01, F02, ... and set `group`, `type_label` and `key` on added entries to match the others.
+   - **Drop** anything not worth the user's time. Then re-sort by `score`, renumber F01, F02, ... and set `group`, `type_label` and `key` on added entries to match the others. A `move_hardcode` spec is `{"target": "Inputs", "numbers": [{"number": "0.15", "label": "...", "places": [{"sheet": "...", "cells": [...]}]}]}`.
 
 5. Apply to a copy:
    ```bash
    python scripts/apply.py "<input.xlsx>" /home/claude/analysis.json "/mnt/user-data/outputs/<name> - decoded.xlsx" \
-       --types /home/claude/types.json --map /home/claude/map/map.json --start-here /home/claude/start.txt \
+       --types /home/claude/types.json --map /home/claude/map/map.json --story /home/claude/story.json \
        --notes /home/claude/notes.json --fixes /home/claude/fixes.json
    ```
    Adds three black tabs:
    - **Legend** (first, and the workbook opens on it).
-   - **Model map**, in the order a newcomer needs it: Start here; the flow map; switches; key inputs; headline results; things to watch; then every tab in flow order. The flow map is built from Excel shapes: one box per tab in its tab colour, in columns by step (linked files in a dashed column on the left, tabs nothing reads in a row underneath), each box a link to its tab with a tooltip saying what it reads and feeds. Lines show the main links only (thicker = more formulas, no labels), run between boxes, and go round the top when they skip a step. Every cell reference and tab name in the tables is a link too (underlined black, because blue means "input" here). Values keep the model's own number formats.
-   - **Suggested fixes**: the top 10 fixes, grouped, with what's wrong, the fix, who applies it (Automatic, Claude by hand, or You) and an **Adopt?** dropdown painted as an input. If there are more, a line says so and invites the user to ask for the full list (`--fixes-limit 0` shows all). A hidden column holds each fix's spec for `fix.py`.
+   - **Model map**, in the order a newcomer needs it: Start here; the flow map; switches; key inputs; headline results; things to watch; then every tab in flow order. Your story.json lists replace the inferred ones; where you give none, the inferred lists show (key inputs ranked with typed targets on output tabs first, lists of records and monthly rows as one line each, hidden tabs nothing reads left out; headline results labelled by the cell whose value is shown, preferring a total column). The flow map is built from Excel shapes: one box per tab in its tab colour, in columns by step (linked files in a dashed column on the left, tabs nothing reads in a row underneath), each box a link to its tab with a tooltip saying what it reads and feeds. Lines show the main links only (thicker = more formulas, no labels), run between boxes, and go round the top when they skip a step. Every cell reference and tab name in the tables is a link too (underlined black, because blue means "input" here). Values keep the model's own number formats.
+   - **Suggested fixes**: the top 10 fixes as one ranked table, with what's wrong, the fix, who applies it (Automatic, Claude by hand, or You) and an **Adopt?** dropdown painted as an input. If there are more, a line says so and invites the user to ask for the full list (`--fixes-limit 0` shows all). A hidden column holds each fix's spec for `fix.py`.
 
    If the workbook hides pictures and shapes (Excel's Ctrl+6 setting, which would hide the map), the decoded copy switches it back on; the output says `objects_switched_on` and Things to watch explains. Mention it: their own charts may reappear too.
 
@@ -178,7 +193,7 @@ Workbook: gridlines off on every tab.
    To add only the Model map, with no repaint, Legend or fixes (for a user who wants the formatting left alone):
    ```bash
    python scripts/apply.py "<input.xlsx>" "/mnt/user-data/outputs/<name> - mapped.xlsx" --map /home/claude/map/map.json \
-       --types /home/claude/types.json --start-here /home/claude/start.txt --map-only
+       --types /home/claude/types.json --story /home/claude/story.json --map-only
    ```
 
    The script edits only formatting XML and adds tabs, notes and the map. Formulas, values, cached results, external links, images, comments and names are untouched (tab-position numbers on tab-specific names and print areas are shifted so they still point at the same tab). Never round-trip the file through openpyxl `save()` instead, as it drops images and external-link caches.
@@ -213,7 +228,7 @@ When the user uploads a decoded workbook with Yes/No picked on the Suggested fix
 
    Shared formulas are written out cell by cell where they're touched. Every moved number is verified afterwards by counting the formulas that point at it; any mismatch is listed under `problems`, so report it rather than saying it worked. This skill's tabs and notes are removed, ready to decode again; the Checks tab stays, because it's part of the model now.
 2. The output lists `for_claude_or_user`: adopted fixes that need judgement and weren't applied (rogue formulas without a clean pattern, INDIRECT/OFFSET, long formulas, anything for the user). For each "claude" one, work out the replacement (read the formulas, trace them, check your version gives the same value) and set it with `--formula` in a re-run from the decoded file. If a fix is too risky to do safely, don't force it: explain what you'd do and why you stopped. "You" fixes go back to the user as clear instructions.
-3. Refresh the saved results: `python scripts/recalc.py "/home/claude/<name> - fixed.xlsx" "/home/claude/<name> - fixed.xlsx"`. Then check the effect: headline results should move only where a fix meant them to (removing a rogue `+500` should move revenue by 500 and nothing else unexpectedly), and every check on the Checks tab should say OK. If one doesn't, say so before going on: the check may have found a real problem.
+3. Refresh the saved results: `python scripts/recalc.py "/home/claude/<name> - fixed.xlsx" "/home/claude/<name> - fixed.xlsx"`. Then check the effect: headline results should move only where a fix meant them to (removing a rogue `+500` should move revenue by 500 and nothing else unexpectedly), and every check on the Checks tab should say OK. If one doesn't, say so before going on: the check may have found a real problem. A check showing "Recalculate in Excel" reads cells LibreOffice couldn't calculate (XLOOKUP and similar on older versions); tell the user to open the file in Excel to see its real result, rather than reporting it as a failure.
 4. Decode the fixed copy again, as in section 3: map it, analyse it, update types.json (Checks is `control`), rewrite Start here and the notes if the fixes changed what they say, then suggest fixes with `--previous /home/claude/decisions.json` so fixes the user said No to come back pre-marked No (and adopted ones are gone, because they're fixed), and apply to `/mnt/user-data/outputs/<name> - fixed - decoded.xlsx`.
 5. Report: what was applied (from the output), the effect on the headline numbers, check results, anything you did by hand or declined, and what's left on the new Suggested fixes tab.
 
@@ -242,6 +257,14 @@ When asked to build an Excel model to these conventions (openpyxl):
 
 ---
 
+## What the scripts are (for maintainers)
+
+- `map_workbook.py`, `trace.py`, `analyse.py`, `suggest_fixes.py`, `apply.py`, `fix.py`, `recalc.py`: the steps above.
+- `workbook_graph.py`: reads a workbook once (formulas, references, labels, dependents) for map and trace.
+- `diagram.py`: lays out the flow map; `package.py` writes it as Excel shapes, and holds the other low-level file edits (relationships, links, notes, removing tabs, the external-link cache).
+- `legend.py` and `palette.py`: the Legend tab and the colours, in one place each.
+- The repository's `tests/` folder builds a test model that recreates problems seen on real models, and checks a decoded file's structure.
+
 ## Known limits
 
 Mapping and tracing:
@@ -254,7 +277,7 @@ Mapping and tracing:
 Repainting:
 - The Legend (and Model map) go in at the front, so tab positions shift. Position-based references in the workbook are updated, but VBA in .xlsm files that refers to tabs by number, such as `Sheets(1)`, will now point at the Legend. Flag this when repainting a macro-enabled workbook.
 - Decoding an already decoded file: strip this skill's tabs first with `fix.py --strip-only` (`apply.py` stops and says so).
-- The flow map's lines are drawn paths, so they don't follow a box someone drags. It shows the 15 biggest links between tabs and 10 from other files; the tab table lists the rest. Very deep models (more than about 8 steps) give a wide map.
+- The flow map's lines are drawn paths, so they don't follow a box someone drags. It shows the 12 biggest links between tabs and 8 from other files; the tab table lists the rest. Very deep models (more than about 8 steps) give a wide map.
 - The repaint changes fills, fonts, borders, tab colours and alignment only. Merged cells keep their horizontal alignment; wrap, indent and rotation are kept.
 - It does NOT move content to B2, because shifting someone else's model risks breaking external links and named ranges. Mention it if content doesn't start in B2 and offer to fix it separately.
 - The inconsistency check compares formula *shape* with immediate neighbours, across the row and down the column. A cell that agrees with its neighbours one way isn't flagged for differing the other way, and a SUM total at the end of a row isn't a rogue. It won't catch a formula with the right shape pointing at the wrong row, or a rogue at the start of a row. A reference typed over as a number (`=E5+3` in a row of `=D5+Inputs!$C$5`) is always flagged.

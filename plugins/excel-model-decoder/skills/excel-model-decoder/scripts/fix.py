@@ -235,9 +235,12 @@ def apply_fixes(root, src, adopted, hand=()):
     # move numbers out of formulas: inputs go in a block under the input tab's last row.
     # Every edit reads the cell's current formula, so several moves on the same cells stack.
     moves = [s for s in adopted if s["type"] == "move_hardcode"]
-    for s in moves:                                   # older fixes.json: one number per fix
+    for s in moves:                                   # older fixes.json: one number, one tab per fix
         if "numbers" not in s:
             s["numbers"] = [{"number": s["number"], "label": s["label"]}]
+        for item in s["numbers"]:
+            if "places" not in item:
+                item["places"] = [{"sheet": s["sheet"], "cells": s["cells"]}]
     by_target = defaultdict(list)
     for s in moves:
         by_target[s.get("target")].append(s)
@@ -267,20 +270,23 @@ def apply_fixes(root, src, adopted, hand=()):
                 e.put_number(f"{get_column_letter(val_col)}{r}", item["number"],
                              styles.numfmt(base_style, input_format(item["number"])))
                 ref = f"{PK.quote_sheet(target)}!${get_column_letter(val_col)}${r}"
-                fe = edit(s["sheet"])
                 changed = 0
-                for cell in s["cells"]:
-                    f = fe.formula(cell)
-                    if not f:
-                        continue
-                    tok = Tokenizer(f)
-                    hits = [t for t in buried_tokens(tok.items) if float(t.value) == num]
-                    for t in hits:
-                        t.value = ref
-                    if hits:
-                        fe.set_formula(cell, "=" + "".join(t.value for t in tok.items))
-                        changed += 1
-                verify.append((s["id"], s["sheet"], s["cells"], ref, changed))
+                for place in item["places"]:
+                    fe = edit(place["sheet"])
+                    n_here = 0
+                    for cell in place["cells"]:
+                        f = fe.formula(cell)
+                        if not f:
+                            continue
+                        tok = Tokenizer(f)
+                        hits = [t for t in buried_tokens(tok.items) if float(t.value) == num]
+                        for t in hits:
+                            t.value = ref
+                        if hits:
+                            fe.set_formula(cell, "=" + "".join(t.value for t in tok.items))
+                            n_here += 1
+                    verify.append((s["id"], place["sheet"], place["cells"], ref, n_here))
+                    changed += n_here
                 placed.append(f"{item['number']} to {target}!{get_column_letter(val_col)}{r} ('{item['label']}', "
                               f"{changed} formula{'s' if changed != 1 else ''})")
             done.append(f"{s['id']}: moved " + "; ".join(placed))
@@ -289,22 +295,28 @@ def apply_fixes(root, src, adopted, hand=()):
         if s["type"] == "align_formula" and s.get("how") == "claude":
             manual.append(s)          # needs a decision about which formula: Claude sets it with --formula
         elif s["type"] == "align_formula":
-            edit(s["sheet"]).set_formula(s["cell"], s["formula"])
-            done.append(f"{s['id']}: {s['sheet']}!{s['cell']} now {s['formula']}")
+            edits_ = s.get("edits") or [{"cell": s["cell"], "formula": s["formula"]}]
+            for e_ in edits_:
+                edit(e_.get("sheet", s["sheet"])).set_formula(e_["cell"], e_["formula"])
+            tabs_ = sorted({e_.get("sheet", s["sheet"]) for e_ in edits_})
+            done.append(f"{s['id']}: {len(edits_)} cell{'s' if len(edits_) != 1 else ''} on {', '.join(tabs_)} now "
+                        f"follow the pattern (e.g. {edits_[0]['cell']} = {edits_[0]['formula']})")
         elif s["type"] == "repoint_external":
-            fe = edit(s["sheet"])
             pat = re.compile(r"'?\[" + re.escape(str(s["ext"])) + r"\]" + re.escape(s["tab"].replace("'", "''"))
                              + r"'?!")
-            n = 0
-            for cell in s["cells"]:
-                f = fe.formula(cell)
-                if f and pat.search(f):
-                    fe.set_formula(cell, pat.sub(PK.quote_sheet(s["tab"]) + "!", f))
-                    n += 1
-            done.append(f"{s['id']}: {n} formula{'s' if n != 1 else ''} on {s['sheet']} now read this file's "
-                        f"{s['tab']} tab")
-            if n != len(s["cells"]):
-                problems.append(f"{s['id']}: expected {len(s['cells'])} formulas to repoint, changed {n}")
+            places = s.get("places") or [{"sheet": s["sheet"], "cells": s["cells"]}]
+            n = expected = 0
+            for place in places:
+                fe = edit(place["sheet"])
+                expected += len(place["cells"])
+                for cell in place["cells"]:
+                    f = fe.formula(cell)
+                    if f and pat.search(f):
+                        fe.set_formula(cell, pat.sub(PK.quote_sheet(s["tab"]) + "!", f))
+                        n += 1
+            done.append(f"{s['id']}: {n} formula{'s' if n != 1 else ''} now read this file's {s['tab']} tab")
+            if n != expected:
+                problems.append(f"{s['id']}: expected {expected} formulas to repoint, changed {n}")
         elif s["type"] == "unit_conversion":
             fe = edit(s["sheet"])
             n = 0
@@ -339,10 +351,15 @@ def apply_fixes(root, src, adopted, hand=()):
         done.append(f"{ref} now {formula}")
 
     # check every reported move really landed: count formulas pointing at each new input
+    by_ref = defaultdict(lambda: [0, 0, ""])
     for fid, sheet, cells, ref, expected in verify:
         fe = edit(sheet)
         found = sum(1 for c in cells if ref.split("!")[-1] in (fe.formula(c) or "")
                     and ref.split("!")[0].strip("'") in (fe.formula(c) or "").replace("'", ""))
+        by_ref[ref][0] += expected
+        by_ref[ref][1] += found
+        by_ref[ref][2] = fid
+    for ref, (expected, found, fid) in by_ref.items():
         if found != expected or expected == 0:
             problems.append(f"{fid}: {ref} should drive {expected} formula(s) but {found} point at it")
 

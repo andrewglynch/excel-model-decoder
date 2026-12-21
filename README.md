@@ -33,7 +33,9 @@ Everything below comes from the test model in [`examples/`](examples), run throu
 
 ![Flow map on a larger test model: an external file feeding Costs, four input tabs feeding Payroll and Recovery, a hidden Old tab, and the P&L at the end](docs/images/flow-map.png)
 
-*The flow map on the larger test model in [`examples/`](examples). The dashed box on the left is another file: Costs reads that file's copy of Payroll instead of this file's own Payroll tab, a classic copy-between-files mistake the map's Things to watch picks up.*
+*The top of the Model map on the larger test model in [`examples/`](examples). The dashed box on the left is another file: Costs reads that file's copy of Payroll instead of this file's own Payroll tab, a classic copy-between-files mistake. The hidden "Old" tab feeds nothing, so it sits with the tabs outside the flow.*
+
+Claude writes the Start here lines, a one-line description of each tab, and the key inputs and headline results it judges matter most. The lists the skill works out for itself are only a starting point, because on a large real-world model a human eye picks better.
 
 **The headline numbers explain themselves.** Each headline result gets an Excel note (hover over the red corner) tracing how it's built, back to the input cells that drive it.
 
@@ -59,9 +61,9 @@ The decoded copy includes a **Suggested fixes** tab with the ten fixes that woul
 
 Pick Yes or No, save, upload the file again and say "apply my suggested fixes". Claude then:
 
-- **moves numbers typed inside formulas** into labelled input cells on your inputs tab, and points the formulas at them (one fix covers an assumption however many rows it's copied down)
+- **moves numbers typed inside formulas** into labelled input cells on your inputs tab, and points the formulas at them. One fix covers an assumption however many rows it's copied down, however the formula is written, and across parallel tabs.
 - **realigns rogue formulas** with the cells around them
-- **repoints formulas** that read another file's copy of a tab back to this file's own tab, once Claude has checked the two line up
+- **repoints formulas** that read another file's copy of a tab back to this file's own tab, but only when the values Excel saved from the other file show the two tabs line up. If they don't, it says so and leaves the change to Claude, by hand.
 - **swaps unit conversions** such as `/1000` for a thousands number format
 - **unhides hidden tabs**
 - **adds checks** on a new Checks tab (no error values anywhere, each scenario switch set to a valid option, plus model-specific tie-outs such as totals agreeing across tabs) with an overall pass/fail line

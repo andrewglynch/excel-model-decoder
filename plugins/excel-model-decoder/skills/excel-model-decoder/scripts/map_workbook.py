@@ -25,6 +25,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import palette as P  # noqa: E402
+from openpyxl.utils import column_index_from_string  # noqa: E402
 from workbook_graph import (BLIND, ERRORS, LOOKUPS, VOLATILE, Workbook, a1, box_a1,  # noqa: E402
                             formula_text, is_number, qs)
 
@@ -230,7 +231,8 @@ def mermaid(W, edges, layers, roles, tabs):
             lines.append(f"    X{i} -.-> {ids[u]}")
     for role, hexcode in colour.items():
         cls = role.replace(" ", "_")
-        lines.append(f"    classDef {cls} fill:#{hexcode},stroke:#595959,color:#000")
+        text = "#fff" if sum(int(hexcode[i:i + 2], 16) for i in (0, 2, 4)) < 300 else "#000"
+        lines.append(f"    classDef {cls} fill:#{hexcode},stroke:#595959,color:{text}")
     for n in W.sheets:
         lines.append(f"    class {ids[n]} {roles[n].replace(' ', '_')}")
     for n in W.sheets:
@@ -274,7 +276,10 @@ RECORD_COLUMN = 5   # this many typed inputs down one column = a list of records
 
 def key_inputs(W, dep, from_tabs, roles=None):
     out = []
+    feeds = {a for (a, b) in W.tab_edges()}
     for sh in W.sheets:
+        if W.wb[sh].sheet_state != "visible" and sh not in feeds:
+            continue                     # a hidden tab nothing reads drives nothing
         for (r, c), cell in W.cells[sh].items():
             v = cell.value
             if formula_text(v) or not (is_number(v) or cell.is_date or isinstance(v, (str, bool))):
@@ -300,7 +305,15 @@ def key_inputs(W, dep, from_tabs, roles=None):
 
     def record_list(sh, col, lst):
         """A list of records (one row per person or item) sits in a table with other
-        input columns on the same rows; a block of assumptions has one value column."""
+        input columns on the same rows; a block of assumptions has one value column. A
+        column on an output tab, or one with formulas among its typed values, is not a list."""
+        raw = sh.strip("'").replace("''", "'")
+        if (roles or {}).get(raw) == "output":
+            return False
+        rows = [r for r, _ in lst]
+        ci = column_index_from_string(col)
+        if any((raw, r, ci) in W.formulas for r in range(min(rows), max(rows) + 1)):
+            return False
         if len(lst) >= 20:
             return True
         rows = {r for r, _ in lst}
@@ -324,11 +337,38 @@ def key_inputs(W, dep, from_tabs, roles=None):
                        "raw": None, "used_by": sum(d["used_by"] for _, d in lst),
                        "other_tabs": sorted(set().union(*[d["other_tabs"] for _, d in lst])),
                        "direct": any(d["direct"] for _, d in lst), "records": len(lst)})
+    # a row of typed values across five or more columns (a monthly series, say) is one input
+    rows_ = defaultdict(list)
+    for d in merged:
+        if d.get("records"):
+            continue
+        sh, ref = d["cell"].rsplit("!", 1)
+        m = re.match(r"([A-Z]+)(\d+)$", ref)
+        if m:
+            rows_[(sh, int(m.group(2)))].append((column_index_from_string(m.group(1)), d))
+    series = []
+    for (sh, r), lst in rows_.items():
+        if len(lst) < RECORD_COLUMN:
+            continue
+        lst.sort(key=lambda x: x[0])
+        first = lst[0][1]
+        row_lab = first["label"].split(" / ")[0] if first["label"] else ""
+        series.append({"cell": f"{sh}!{lst[0][1]['cell'].rsplit('!', 1)[1]}:{lst[-1][1]['cell'].rsplit('!', 1)[1]}",
+                       "label": f"{row_lab or 'Values'} ({len(lst)} columns)",
+                       "value": f"{len(lst)} values", "raw": None,
+                       "used_by": sum(d["used_by"] for _, d in lst),
+                       "other_tabs": sorted(set().union(*[d["other_tabs"] for _, d in lst])),
+                       "direct": any(d["direct"] for _, d in lst), "records": len(lst)})
+        for _, d in lst:
+            d["_drop"] = True
+    merged = [d for d in merged if not d.get("_drop")] + series
     out = merged
     on_output = lambda d: (roles or {}).get(d["cell"].rsplit("!", 1)[0].strip("'").replace("''", "'")) \
         == "output"  # noqa: E731
     # typed numbers on output tabs (targets, budgets) come first: they drive the headline directly
-    out.sort(key=lambda d: (not d["direct"], not on_output(d), -len(d["other_tabs"]), -d["used_by"]))
+    # lists and series rank by how much each value is used, not the total across all of them
+    out.sort(key=lambda d: (not d["direct"], not on_output(d), -len(d["other_tabs"]),
+                            -d["used_by"] / d.get("records", 1)))
     return out
 
 
@@ -341,7 +381,6 @@ def switches(W, tabs, dep):
                 m = re.match(r"([A-Z]+)(\d+)", first)
                 if not m:
                     continue
-                from openpyxl.utils import column_index_from_string
                 r, c = int(m.group(2)), column_index_from_string(m.group(1))
                 out.append({"cells": f"{qs(sh)}!{rng}", "label": W.label(sh, r, c),
                             "current": fmt(W.raw(sh, r, c)), "options": dv["source"],
@@ -362,18 +401,50 @@ def switches(W, tabs, dep):
     return out
 
 
-def block_title(W, sh, r, c):
-    """The title over a block of columns: the second text found going up from row r in
-    column c (the first is usually the column header), else the first."""
-    found = []
-    for rr in range(r - 1, 0, -1):
-        cell = W.cells.get(sh, {}).get((rr, c))
-        v = cell.value if cell is not None else None
-        if isinstance(v, str) and not formula_text(v):
-            found.append(v.strip())
-            if len(found) == 2:
-                break
-    return found[-1] if found else ""
+NOT_HEADLINE = re.compile(r"\bcheck|\bdiff(erence)?\b|\bvariance to\b|\berror", re.I)
+
+
+def value_cell(W, sh, r, run):
+    """The cell whose value stands for a row of results: a total column if there is one
+    (a SUM over the rest of the row, or a sum of every other cell in it), else the last."""
+    if len(run) == 1:
+        return run[0]
+    others = set(run)
+    for c in run:
+        refs = [x for x in W.refs.get((sh, r, c), []) if not x.external and (x.sheet or sh) == sh and x.box]
+        covered = set()
+        for x in refs:
+            if x.box[0] <= r <= x.box[2]:
+                covered |= {cc for cc in range(x.box[1], x.box[3] + 1)}
+        rest = others - {c}
+        if rest and rest <= covered:
+            return c
+        # a total of the row's other cells even when they're not all formulas (e.g. typed targets)
+        if covered and len(covered & set(range(min(run), max(run) + 1))) >= max(2, len(rest)):
+            return c
+    return run[-1]
+
+
+def block_title(W, sh, r, c, c_min=0):
+    """The title over a block of columns starting at column c: text above the block's
+    column-header row, in the block's first column or just to its left (but right of the
+    previous block, c_min), e.g. "Base" over C:E and "Increased headcount" over K:M."""
+    cells = W.cells.get(sh, {})
+    hr = None
+    for rr in range(r - 1, max(0, r - 60), -1):          # the column-header row of this block
+        cell = cells.get((rr, c))
+        if cell is not None and isinstance(cell.value, str) and not formula_text(cell.value):
+            hr = rr
+            break
+    if hr is None:
+        return ""
+    for rr in range(hr - 1, max(0, hr - 6), -1):
+        for cc in range(c, max(c_min, c - 4), -1):
+            cell = cells.get((rr, cc))
+            if cell is not None and isinstance(cell.value, str) and not formula_text(cell.value) \
+                    and len(cell.value) <= 40:
+                return cell.value.strip()
+    return ""
 
 
 def key_outputs(W, roles, dep, from_tabs):
@@ -407,15 +478,20 @@ def key_outputs(W, roles, dep, from_tabs):
                     cur.append(c)
             runs.append(cur)
             lab = W.row_label(sh, r, cols[0])
-            for run in runs:
-                title = block_title(W, sh, r, run[0]) if len(runs) > 1 else ""
-                last = W.value(sh, r, run[-1])
+            for i, run in enumerate(runs):
+                title = block_title(W, sh, r, run[0], runs[i - 1][-1] if i else 0) if len(runs) > 1 else ""
+                vc = value_cell(W, sh, r, run)
+                last = W.value(sh, r, vc)
                 is_err = isinstance(last, str) and last.startswith("#")
+                head = W.col_label(sh, r, vc)
+                parts = [x for x in (title, head) if x and x != lab]
                 ends.append({"tab": sh, "row": r, "cells": f"{qs(sh)}!{box_a1((r, run[0], r, run[-1]))}",
-                             "label": lab + (f" ({title})" if title else ""),
-                             "last_value": fmt(last, numfmt(W, sh, r, run[-1])),
-                             "raw": last if is_number(last) else None, "numfmt": numfmt(W, sh, r, run[-1]),
-                             "headline": bool(RESULT_WORDS.search(lab or "")) and not is_err,
+                             "cell": f"{qs(sh)}!{a1(r, vc)}",
+                             "label": lab + (f" ({', '.join(parts)})" if parts else ""),
+                             "last_value": fmt(last, numfmt(W, sh, r, vc)),
+                             "raw": last if is_number(last) else None, "numfmt": numfmt(W, sh, r, vc),
+                             "headline": bool(RESULT_WORDS.search(lab or "")) and not is_err
+                             and not NOT_HEADLINE.search(lab or ""),
                              "hidden": W.wb[sh].sheet_state != "visible", "block": runs.index(run)})
     # visible tabs first, hidden scratch tabs last; the first (base) block before alternatives
     ends.sort(key=lambda d: (not d["headline"], d["hidden"], roles[d["tab"]] != "output",
@@ -446,9 +522,22 @@ def risks(W, tabs, loops, checks):
     if hidden:
         out.append(("Hidden tabs", ", ".join(hidden) + ". Unhide to see everything the model uses."))
     errs = {n: tabs[n]["errors"] for n in W.sheets if tabs[n]["errors"]}
-    if errs:
+    feeds = {a for (a, b) in W.tab_edges()}
+    dead = {n for n in W.sheets if tabs[n]["state"] != "visible" and n not in feeds}
+    used = {n: e for n, e in errs.items() if n not in dead}
+    unused = {n: e for n, e in errs.items() if n in dead}
+    if used:
         out.append(("Error values showing", "; ".join(
-            f"{n}: {len(e)} cells, e.g. {e[0][0]} {e[0][1]}" for n, e in errs.items())))
+            f"{n}: {len(e)} cells, e.g. {e[0][0]} {e[0][1]}" for n, e in used.items())))
+    if unused:
+        out.append(("Errors on tabs nothing reads", "; ".join(f"{n}: {len(e)} cells" for n, e in unused.items())
+                    + ". These hidden tabs don't feed the model, so the errors don't reach any result."))
+    personal = sorted({os.path.basename(p) for p in W.ext_files.values()
+                       if re.search(r"-my\.sharepoint\.com/personal/|/Users/[^/]+/|OneDrive -|/OneDrive/|"
+                                    r"\\Users\\|/Desktop/|/Downloads/", p.replace("\\", "/"), re.I)})
+    if personal:
+        out.append(("Links to personal storage", ", ".join(personal) + " sit in someone's personal OneDrive or "
+                    "computer, so the links break for anyone else and when that person leaves."))
     blind = {n: {k: v for k, v in tabs[n]["volatile"].items() if k in BLIND} for n in W.sheets}
     blind = {n: v for n, v in blind.items() if v}
     if blind:
@@ -513,6 +602,9 @@ def build(path, do_checks=True):
     inputs = key_inputs(W, dep, from_tabs, roles)
     sw = switches(W, tabs, dep)
     picked, ends = key_outputs(W, roles, dep, from_tabs)
+    if do_checks and len(W.formulas) > 30000:
+        print(f"Large workbook ({len(W.formulas):,} formulas): the formula checks can take a couple of minutes. "
+              "Add --no-checks to skip them.", file=sys.stderr, flush=True)
     checks = run_checks(path) if do_checks else {}
     if "_error" in checks:
         checks_err, checks = checks["_error"], {}
