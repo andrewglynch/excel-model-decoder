@@ -159,8 +159,18 @@ def looks_like_divider(W, name, t):
     return caps or bool(re.search(r"[<>=|#*~_]|-{2,}|\b(section|start|end|divider)\b", name, re.I))
 
 
-def flow(W, tabs):
-    edges = W.tab_edges()
+CHECK_TAB = re.compile(r"^\s*(error\s+)?(checks?|controls?|admin)\s*$", re.I)
+
+
+def check_tabs(W):
+    """Tabs that only watch the model (a Checks tab and the like). They read from
+    everywhere, so they are kept out of the flow: otherwise the real output tabs
+    would stop looking like the end of the line."""
+    return {n for n in W.sheets if CHECK_TAB.match(n)}
+
+
+def flow(W, tabs, watchers=frozenset()):
+    edges = Counter({k: v for k, v in W.tab_edges().items() if k[1] not in watchers})
     names = W.sheets
     comps = scc(names, edges)
     comp_of = {n: i for i, comp in enumerate(comps) for n in comp}
@@ -185,7 +195,9 @@ def flow(W, tabs):
     for n in names:
         t = tabs[n]
         mostly_inputs = t["inputs"] > t["formulas"]
-        if not indeg[n] and not outdeg[n]:
+        if n in watchers:
+            roles[n] = "checks"
+        elif not indeg[n] and not outdeg[n]:
             roles[n] = "divider" if looks_like_divider(W, n, t) else "standalone"
         elif not indeg[n]:
             roles[n] = "input" if mostly_inputs or not t["formulas"] else "source calculation"
@@ -201,7 +213,7 @@ def mermaid(W, edges, layers, roles, tabs):
     ids = {n: f"T{i}" for i, n in enumerate(W.sheets)}
     colour = {"input": P.TAB["input"], "source calculation": P.TAB["calculation"],
               "calculation": P.TAB["calculation"], "output": P.TAB["output"], "standalone": "FFFFFF",
-              "divider": P.TAB["divider"]}
+              "divider": P.TAB["divider"], "checks": P.TAB["control"]}
     lines = ["flowchart LR"]
     for n in sorted(W.sheets, key=lambda x: (layers[x], W.sheets.index(x))):
         lab = n.replace('"', "'")
@@ -409,8 +421,10 @@ def run_checks(path):
 def build(path, do_checks=True):
     W = Workbook(path)
     tabs = {n: profile_tab(W, n) for n in W.sheets}
-    edges, layers, roles, loops = flow(W, tabs)
+    watchers = check_tabs(W)
+    edges, layers, roles, loops = flow(W, tabs, watchers)
     dep, from_tabs = W.dependents_count()
+    from_tabs = defaultdict(set, {k: v - watchers for k, v in from_tabs.items() if v - watchers})
     inputs = key_inputs(W, dep, from_tabs)
     sw = switches(W, tabs, dep)
     picked, ends = key_outputs(W, roles, dep, from_tabs)

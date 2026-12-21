@@ -8,7 +8,8 @@ Upload a workbook and ask "how does this model work?" or "where does the profit 
 - **Find what matters**: the key inputs and scenario switches, and where the answers are.
 - **Trace any number** back to the typed inputs it comes from, in plain English.
 - **Flag the risks**: numbers typed inside formulas, formulas out of step with their neighbours, hidden tabs, external links, INDIRECT/OFFSET, error values, macros, manual calculation.
-- **Make it readable**: repaint a copy to a simple colour code, with a **Legend** tab and a **Model map** tab, so the documentation lives inside the file from then on.
+- **Make it readable**: repaint a copy to a simple colour code, with a **Legend** tab and a **Model map** tab (flow diagram and clickable links), and notes on the headline numbers explaining how each is built, so the documentation lives inside the file from then on.
+- **Suggest fixes you can pick from**: a **Suggested fixes** tab lists what would make the model clearer and safer, each with an Adopt? dropdown. Mark Yes or No, upload it again, and Claude applies the ones you chose.
 
 Your original file is never changed. Everything is written to a new copy.
 
@@ -26,6 +27,14 @@ Everything below comes from the test model in [`examples/`](examples), run throu
 
 *Tab bar drawn from the tab names and colours saved in each file. The hidden Lookups tab gets coloured too, but Excel doesn't show hidden tabs in the bar.*
 
+**A map you can click through.** The Model map opens with a diagram of how the tabs feed each other: tab boxes in their tab colours, arrows labelled with the number of formulas on each link, and hidden tabs dashed. Every tab name and cell reference on the map is a link that takes you straight there.
+
+![Flow diagram: Inputs and the hidden Lookups tab feed Calc with 50 and 12 formulas, Calc feeds Summary with 3, and the Cover sits outside the flow](docs/images/flow-diagram.png)
+
+**The headline numbers explain themselves.** Each headline result gets an Excel note (hover over the red corner) tracing how it's built, back to the input cells that drive it.
+
+![An Excel note on Profit after tax explaining it is the 12-month total from Calc, revenue less staff and other costs less tax at the 25% rate, with the input cells named](docs/images/note.png)
+
 **Inputs in blue.** Every typed value the model runs on gets a light blue fill and a dashed border, so you can see straight away what you're allowed to change. That includes the Scenario dropdown, because twelve formulas read it.
 
 ![Inputs tab before and after: typed assumptions turn light blue with dashed borders, labels navy](docs/images/inputs-before-after.png)
@@ -38,12 +47,35 @@ Everything below comes from the test model in [`examples/`](examples), run throu
 
 ![Summary tab before and after](docs/images/summary-before-after.png)
 
+## Suggested fixes: you choose, Claude applies
+
+The decoded copy includes a **Suggested fixes** tab: one row per fix, grouped, saying what's wrong, what the fix is, and whether it's applied automatically, by Claude by hand, or needs you. Each row has an **Adopt?** dropdown, coloured blue like every other input.
+
+![The Suggested fixes tab: numbers to move out of formulas, a rogue formula, a hidden tab, three checks to add and an INDIRECT to replace, each with an Adopt? dropdown](docs/images/suggested-fixes.png)
+
+Pick Yes or No, save, upload the file again and say "apply my suggested fixes". Claude then:
+
+- **moves numbers typed inside formulas** into labelled input cells on the inputs tab, and points the formulas at them
+- **realigns rogue formulas** with the rest of their row
+- **unhides hidden tabs**
+- **adds checks** on a new Checks tab (no error values anywhere, each scenario switch set to a valid option, plus model-specific tie-outs such as totals agreeing across tabs) with an overall pass/fail line
+- does the **judgement calls** you adopted by hand, such as replacing an INDIRECT, or explains why it shouldn't
+- **decodes the result again**, so you get a fresh Model map and a shorter Suggested fixes list. Anything you said No to comes back already marked No.
+
+The edits are made directly in the file, so your charts, images and notes survive.
+
+![After the fixes: the two numbers now sit as labelled inputs on the Inputs tab, a new Checks tab shows all checks passing, and the calculation tab has no pink or dark red left](docs/images/fixes-applied.png)
+
+*After adopting the fixes on the test model. Removing the rogue `+500` takes revenue down by exactly 500 and profit after tax to (28,701); every check passes.*
+
 ## What you get
 
 | | |
 |---|---|
 | **A briefing in the chat** | What the model is for, how it flows, where to change things, where the answers are, how the headline number is built, and what to watch out for. |
-| **Model map tab** | The same map, inside the workbook: tabs in flow order, key inputs, switches, results and risks. |
+| **Model map tab** | The same map, inside the workbook: a flow diagram, then tabs in flow order, key inputs, switches, results and risks, all clickable. |
+| **Notes on the headline numbers** | A plain-English explanation on each headline result, naming the inputs behind it. |
+| **Suggested fixes tab** | Fixes to pick from with an Adopt? dropdown. Claude applies the ones you choose. |
 | **Legend tab** | What every cell and tab colour means, at the front of the workbook. |
 | **Change log tab** | Every flagged cell, for checking (delete it before sharing if you like). |
 
@@ -51,7 +83,7 @@ Everything below comes from the test model in [`examples/`](examples), run throu
 
 *The Model map shows values in the model's own number formats: the tax rate as 25%, money with thousands separators, losses in brackets.*
 
-See [`examples/`](examples) for a test model before and after, and the full map Claude produced for it.
+See [`examples/`](examples) for the test model at every stage: the original, the decoded copy, the decoded copy with fixes picked, the decoded copy after the fixes were applied, and the full map Claude produced.
 
 ## Install
 
@@ -70,7 +102,7 @@ claude plugin install excel-model-decoder@excel-model-decoder-marketplace
 ```
 (Or from inside a session, `/plugin marketplace add andrewglynch/excel-model-decoder`.)
 
-**Requirements:** Python 3 with `openpyxl` and `lxml`, which Claude's own environment already has. LibreOffice is optional, for recalculating files and rendering previews.
+**Requirements:** Python 3 with `openpyxl`, `lxml` and Pillow, which Claude's own environment already has. LibreOffice is optional; it's used to refresh the numbers after fixes are applied and to render previews.
 
 ## Using it
 
@@ -82,6 +114,7 @@ Upload an `.xlsx` or `.xlsm` file and ask things like:
 - "Check this model for hard-codes and rogue formulas."
 - "Colour-code this to the conventions and add a model map."
 - "Add a model map tab but don't change the formatting."
+- "Apply my suggested fixes." (with the decoded file, Adopt? column filled in)
 
 ## The colour code
 
@@ -109,6 +142,7 @@ Every repainted workbook opens on this Legend tab:
 - INDIRECT and OFFSET build references at run time, so they are flagged rather than followed.
 - VBA, Power Query, the Data Model and data held in linked external files are not analysed (their presence is flagged).
 - Values come from the results saved in the file. If it was saved in manual calculation mode, they may be out of date.
+- Suggested fixes are suggestions. A formula that differs from its row may be a deliberate one-off adjustment: say No to that fix and give it its own labelled row instead.
 
 It is an automated first pass. Check what it tells you before relying on it.
 
@@ -127,11 +161,16 @@ plugins/excel-model-decoder/
     scripts/map_workbook.py              maps tabs, flow, inputs, switches, outputs, risks
     scripts/trace.py                     traces how a cell is built, or what it feeds
     scripts/analyse.py                   classifies cells, flags hard-codes and rogue formulas
-    scripts/apply.py                     repaints a copy, adds Legend, Model map, Change log
+    scripts/apply.py                     repaints a copy, adds Legend, Model map, Suggested fixes, notes, Change log
+    scripts/diagram.py                   draws the flow diagram for the Model map
+    scripts/suggest_fixes.py             lists fixes worth making, for the Suggested fixes tab
+    scripts/fix.py                       applies the fixes a user adopted; strips the skill's tabs
+    scripts/recalc.py                    refreshes saved results with LibreOffice after formulas change
+    scripts/package.py                   low-level file helpers: links, pictures, notes, tabs
     scripts/legend.py                    Legend tab content
     scripts/palette.py                   the colours, in one place
     scripts/workbook_graph.py            shared engine that reads the workbook's references
-examples/                                a test model, before and after
+examples/                                a test model at every stage
 ```
 
 ## Licence

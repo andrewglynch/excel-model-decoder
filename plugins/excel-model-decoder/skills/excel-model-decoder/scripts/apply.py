@@ -37,6 +37,7 @@ from openpyxl.utils import column_index_from_string, get_column_letter, range_bo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import palette as _P  # noqa: E402
+import package as PK  # noqa: E402
 from legend import COLUMN_WIDTHS as LEGEND_WIDTHS, TITLE as LEGEND_TITLE, legend_layout  # noqa: E402
 
 NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
@@ -156,13 +157,34 @@ class Styles:
         self.xf_cache[key] = self._add(self.xfs, new)
         return self.xf_cache[key]
 
-    def aligned(self, xf_id, horizontal, indent=None):
+    def underlined(self, xf_id):
+        """Copy of an xf with underlined text (in-workbook links on control tabs).
+        Links stay black: blue means "input" in these conventions."""
+        key = ("u", xf_id)
+        if key in self.xf_cache:
+            return self.xf_cache[key]
+        new = copy.deepcopy(self.xfs[xf_id])
+        src = self.fonts[int(new.get("fontId", "0"))]
+        f = copy.deepcopy(src)
+        if f.find(N + "u") is None:
+            parts = {etree.QName(c).localname: c for c in f}
+            parts["u"] = etree.Element(N + "u")
+            f = etree.Element(N + "font")
+            for name in FONT_ORDER:
+                if name in parts:
+                    f.append(parts[name])
+        new.set("fontId", str(self._add(self.fonts, f)))
+        new.set("applyFont", "1")
+        self.xf_cache[key] = self._add(self.xfs, new)
+        return self.xf_cache[key]
+
+    def aligned(self, xf_id, horizontal, indent=None, wrap=False):
         """Copy of an xf with horizontal alignment set (None = leave as is) and vertical centre.
 
         Wrap text, indent and rotation already on the cell are kept. indent (in
         characters) pads the cell from the side it is aligned to.
         """
-        key = ("align", xf_id, horizontal, indent)
+        key = ("align", xf_id, horizontal, indent, wrap)
         if key in self.xf_cache:
             return self.xf_cache[key]
         new = copy.deepcopy(self.xfs[xf_id])
@@ -182,6 +204,8 @@ class Styles:
             al.set(k, v)
         if indent:
             al.set("indent", str(indent))
+        if wrap:
+            al.set("wrapText", "1")
         prot = new.find(N + "protection")
         if prot is not None:
             prot.addprevious(al)
@@ -474,14 +498,39 @@ def write_log_sheet(root, rows, styles):
     return write_rows_sheet(root, rows, styles, "Change log", [2.5, 48, 34, 60, 50])
 
 
-def write_rows_sheet(root, rows, styles, title, widths, position=None, first=False, table_width=None):
+class Formula(str):
+    """A cell value to write as a formula (without the leading =) rather than text."""
+
+
+PICTURE = "\x00picture"   # a row holding only this marks where the flow diagram goes
+ROW_PX = 20                # a default 15pt row is 20 pixels high
+
+
+def write_rows_sheet(root, rows, styles, title, widths, position=None, first=False, table_width=None,
+                     picture=None, validations=(), hidden_cols=(), wrap_cols=(), freeze_row=None):
     """A black control tab built from rows of cells, starting in B2.
 
-    Each cell is (value, style) or (value, style, number_format). style is None
-    (plain), "header" (navy bar), "title" (bold section title) or a category.
-    With table_width set, header rows are extended to that many columns so every
-    bar is the same width, and table rows get a thin line underneath.
+    Each cell is (value, style[, number_format[, link]]). style is None (plain),
+    "header" (navy bar), "title" (bold section title) or a category. link is a
+    place in the workbook such as 'Inputs'!C7; the cell becomes a clickable link.
+    A Formula value is written as a formula.
+
+    table_width: header rows are extended to that many columns so every bar is the
+    same width, and table rows get a thin line underneath.
+    picture: (png_path, width_px, height_px, description), placed where a row holds
+    only PICTURE; enough empty rows are left for it.
+    validations: [(sqref, "Yes,No")] dropdown lists. hidden_cols: 1-based column
+    numbers to hide. wrap_cols: 1-based columns whose text wraps (rows grow to fit).
     """
+    if picture:
+        out = []
+        for row in rows:
+            if row and row[0][0] == PICTURE:
+                out.append([(PICTURE, None)])
+                out += [[] for _ in range(-(-picture[2] // ROW_PX))]
+            else:
+                out.append(row)
+        rows = out
     base = 0
     sid = {k: styles.xf(base, k) for k in FILL if k != "blank"}
     plain = styles.xf(base, "note")
@@ -494,11 +543,16 @@ def write_rows_sheet(root, rows, styles, title, widths, position=None, first=Fal
     sv = etree.SubElement(svs, N + "sheetView", showGridLines="0", workbookViewId="0")
     if first:
         sv.set("tabSelected", "1")
+    if freeze_row:
+        etree.SubElement(sv, N + "pane", ySplit=str(freeze_row - 1), topLeftCell=f"A{freeze_row}",
+                         activePane="bottomLeft", state="frozen")
     etree.SubElement(ws, N + "sheetFormatPr", defaultRowHeight="15")
     cols = etree.SubElement(ws, N + "cols")
     # column A stays empty and narrow: the tab starts in B2 like every other tab
     for i, w in enumerate(widths, start=1):
-        etree.SubElement(cols, N + "col", min=str(i), max=str(i), width=str(w), customWidth="1")
+        c = etree.SubElement(cols, N + "col", min=str(i), max=str(i), width=str(w), customWidth="1")
+        if i in hidden_cols:
+            c.set("hidden", "1")
     sd = etree.SubElement(ws, N + "sheetData")
 
     def is_num(v):
@@ -516,18 +570,25 @@ def write_rows_sheet(root, rows, styles, title, widths, position=None, first=Fal
                 return "right"
         return "left"
 
+    links, pic_row = [], None
     for ri, row in enumerate(rows):
         r = etree.SubElement(sd, N + "row", r=str(ri + 2))
+        if row and row[0][0] == PICTURE:
+            pic_row = ri + 1          # 0-based row index of this sheet row
+            continue
         header = is_header_row(row)
         table_row = table_width and not header and len(row) >= 2
         cells = list(row)
         if table_width and (header or table_row):
             pad = ("", "header") if header else ("", None)
             cells += [pad] * (table_width - len(cells))
+        lines = 1
         for ci, cell in enumerate(cells):
             val, cat = cell[0], cell[1]
             nf = cell[2] if len(cell) > 2 else None
-            ref = f"{get_column_letter(ci + 2)}{ri + 2}"
+            link = cell[3] if len(cell) > 3 else None
+            col = ci + 2
+            ref = f"{get_column_letter(col)}{ri + 2}"
             if cat == "header":
                 h = header_align(ri, ci) if ci < len(row) else "left"
             else:
@@ -535,13 +596,23 @@ def write_rows_sheet(root, rows, styles, title, widths, position=None, first=Fal
             xf = sid[cat] if cat else plain
             if is_num(val):
                 xf = styles.numfmt(xf, nf)
-            if table_row:
+            if link and val != "":
+                xf = styles.underlined(xf)
+                links.append((ref, link, str(val)))
+            if table_row and cat not in DASHED:
                 xf = styles.underline(xf)
             # pad left-aligned text after the first column, so it never runs
             # straight on from a right-aligned number in the column before
             pad = 1 if table_width and ci > 0 and h == "left" else None
-            s = str(styles.aligned(xf, h, indent=pad))
-            if val == "":
+            wrap = col in wrap_cols and not header
+            if wrap and isinstance(val, str) and val:
+                chars = max(8, int(widths[col - 1] * 1.15) - 2)
+                lines = max(lines, sum(-(-len(p) // chars) or 1 for p in val.split("\n")))
+            s = str(styles.aligned(xf, h, indent=pad, wrap=wrap))
+            if isinstance(val, Formula):
+                c = etree.SubElement(r, N + "c", r=ref, s=s)
+                etree.SubElement(c, N + "f").text = str(val).lstrip("=")
+            elif val == "":
                 etree.SubElement(r, N + "c", r=ref, s=s)
             elif is_num(val):
                 c = etree.SubElement(r, N + "c", r=ref, s=s)
@@ -552,11 +623,27 @@ def write_rows_sheet(root, rows, styles, title, widths, position=None, first=Fal
                 t = etree.SubElement(is_, N + "t")
                 t.text = str(val)
                 t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+        if lines > 1:
+            r.set("ht", str(15 * lines + 3))
+            r.set("customHeight", "1")
+    if validations:
+        dvs = etree.SubElement(ws, N + "dataValidations", count=str(len(validations)))
+        for sqref, options in validations:
+            dv = etree.SubElement(dvs, N + "dataValidation", type="list", allowBlank="1",
+                                  showErrorMessage="1", sqref=sqref)
+            etree.SubElement(dv, N + "formula1").text = '"' + options + '"'
+    PK.add_hyperlinks(ws, links)
     etree.SubElement(ws, N + "pageMargins", left="0.5", right="0.5", top="0.6",
                      bottom="0.6", header="0.3", footer="0.3")
     etree.SubElement(ws, N + "pageSetup", orientation="landscape", fitToWidth="1", fitToHeight="0")
 
-    return register_sheet(root, ws, title, first=first, position=position)
+    part, name = register_sheet(root, ws, title, first=first, position=position)
+    if picture and pic_row is not None:
+        t = PK.parse(Path(root) / part)
+        PK.add_picture(root, part, t.getroot(), picture[0], pic_row, 1, picture[1], picture[2],
+                       "Flow diagram", picture[3])
+        PK.write(t, Path(root) / part)
+    return part, name
 
 
 def register_sheet(root, ws, base_name, first=False, position=None):
@@ -685,6 +772,7 @@ def write_legend_sheet(root, styles):
 
 MAP_WIDTHS = [2.5, 40, 14, 15, 20, 22, 46]   # column A (spacer), then B:G
 MAP_TABLE_WIDTH = len(MAP_WIDTHS) - 1         # header bars and row lines run B:G
+REF_SPLIT = re.compile(r"^(?:'((?:[^']|'')+)'|([^!:]+))!\$?([A-Z]+)\$?(\d+)(?::\$?([A-Z]+)\$?(\d+))?$")
 
 
 def _v(d, key):
@@ -705,67 +793,144 @@ def _v(d, key):
     return v, nf
 
 
-def build_map_rows(m):
-    """Rows for the Model map tab, from map_workbook.py's map.json."""
+def cell_link(ref, sheets):
+    """Link target for text such as Inputs!C7, 'P&L'!C5:N5, or None if it isn't a plain reference."""
+    m = REF_SPLIT.match(str(ref).strip())
+    if not m:
+        return None
+    sheet = (m.group(1) or m.group(2)).replace("''", "'")
+    if sheet not in sheets:
+        return None
+    rng = f"{m.group(3)}{m.group(4)}" + (f":{m.group(5)}{m.group(6)}" if m.group(5) else "")
+    return f"{PK.quote_sheet(sheet)}!{rng}"
+
+
+def tab_link(name, sheets):
+    return f"{PK.quote_sheet(name)}!A1" if name in sheets else None
+
+
+def build_map_rows(m, sheets, diagram=False, admin=()):
+    """Rows for the Model map tab, from map_workbook.py's map.json.
+    sheets: tab names in the workbook (for links). diagram: leave room for the flow picture.
+    admin: control tabs (Checks and the like), left out of the results."""
     H, T = "header", "title"
     C = "#,##0"
     rows = [[("Model map", H)],
             [(f"How {m['file']} fits together. Generated {dt.date.today().strftime('%d %B %Y')}. "
-              "Roles and labels are inferred from the layout, so check them.", None)], []]
+              "Roles and labels are inferred from the layout, so check them. "
+              "Underlined tab names and cells are links.", None)], []]
+    n = 0
 
-    rows.append([("1. How the tabs fit together, in the order data flows", T)])
+    def section(title):
+        nonlocal n
+        n += 1
+        rows.append([(f"{n}. {title}", T)])
+
+    if diagram:
+        section("How the tabs fit together")
+        rows.append([(PICTURE, None)])
+        rows.append([])
+
+    section("Tabs, in the order data flows")
     rows.append([("Tab", H), ("Step", H), ("Role", H), ("Reads from", H), ("Feeds", H), ("What it holds", H)])
     tabs = [t for t in m["tabs"] if t["role"] != "divider"]
     dividers = [t["name"] for t in m["tabs"] if t["role"] == "divider"]
+
+    def one_link(names):
+        return tab_link(names[0], sheets) if len(names) == 1 else None
+
     for t in sorted(tabs, key=lambda t: t["layer"]):
         name = t["name"] + (" (hidden)" if t["state"] != "visible" else "")
         what = t["title"] or "; ".join(t["row_labels"][:4])
-        rows.append([(name, None), (t["layer"] + 1, None, "0"), (t["role"].capitalize(), None),
-                     (", ".join(t["reads_from"]) or "-", None), (", ".join(t["feeds"]) or "-", None),
+        rows.append([(name, None, None, tab_link(t["name"], sheets)), (t["layer"] + 1, None, "0"),
+                     (t["role"].capitalize(), None),
+                     (", ".join(t["reads_from"]) or "-", None, None, one_link(t["reads_from"])),
+                     (", ".join(t["feeds"]) or "-", None, None, one_link(t["feeds"])),
                      (what or "-", None)])
     if dividers:
         rows.append([("Section divider tabs (no data, not part of the flow): " + ", ".join(dividers) + ".", None)])
     rows.append([])
 
-    rows.append([("2. Key inputs: change these to change the model", T)])
+    section("Key inputs: change these to change the model")
     rows.append([("Input", H), ("Cell", H), ("Value", H), ("Formulas using it", H),
                  ("Other tabs using it", H)])
     for d in m["key_inputs"][:25]:
         v, nf = _v(d, "value")
-        rows.append([(d["label"] or "-", None), (d["cell"], None), (v, None, nf),
-                     (d["used_by"], None, C), (", ".join(d["other_tabs"]) or "-", None)])
+        rows.append([(d["label"] or "-", None), (d["cell"], None, None, cell_link(d["cell"], sheets)),
+                     (v, None, nf), (d["used_by"], None, C),
+                     (", ".join(d["other_tabs"]) or "-", None, None, one_link(d["other_tabs"]))])
     if m["switches"]:
         rows.append([])
-        rows.append([("3. Switches and dropdowns: scenario controls", T)])
+        section("Switches and dropdowns: scenario controls")
         rows.append([("Switch", H), ("Cell", H), ("Current", H), ("Options", H)])
         for d in m["switches"]:
             opts = str(d["options"]).strip('"').replace(",", ", ") or "-"
-            rows.append([(d["label"] or "-", None), (d["cells"], None), (d["current"] or "-", None), (opts, None)])
-    n = 4 if m["switches"] else 3
+            rows.append([(d["label"] or "-", None), (d["cells"], None, None, cell_link(d["cells"], sheets)),
+                         (d["current"] or "-", None), (opts, None)])
     rows.append([])
-    rows.append([(f"{n}. Results: where the answers are", T)])
+    section("Results: where the answers are")
     rows.append([("Result", H), ("Cell", H), ("Latest value", H), ("Used by", H)])
     for d in m["outputs_picked_up"][:20]:
         v, nf = _v(d, "value")
-        rows.append([(d["label"] or "-", None), (d["cell"], None), (v, None, nf), (", ".join(d["read_by"]), None)])
-    for d in [e for e in m["end_results"] if e["headline"]][:20]:
+        rows.append([(d["label"] or "-", None), (d["cell"], None, None, cell_link(d["cell"], sheets)),
+                     (v, None, nf), (", ".join(d["read_by"]), None, None, one_link(d["read_by"]))])
+    for d in [e for e in m["end_results"] if e["headline"] and e["tab"] not in admin][:20]:
         v, nf = _v(d, "last_value")
-        rows.append([(d["label"] or "-", None), (d["cells"], None), (v, None, nf), ("Final result", None)])
+        rows.append([(d["label"] or "-", None), (d["cells"], None, None, cell_link(d["cells"], sheets)),
+                     (v, None, nf), ("Final result", None)])
     rows.append([])
-    rows.append([(f"{n + 1}. Things to watch", T)])
+    section("Things to watch")
     rows.append([("Issue", H), ("Detail", H)])
     for r in m["risks"] or [{"what": "Nothing obvious", "detail": "No structural red flags found."}]:
         rows.append([(r["what"], None), (r["detail"], None)])
     return rows
 
 
-def main(src, analysis, out, map_json=None, map_only=False):
+FIX_WIDTHS = [2.5, 6, 9, 20, 18, 52, 52, 16, 30]   # A spacer, B:I (I holds the spec, hidden)
+FIX_HOW = {"auto": "Automatic", "claude": "Claude, by hand", "you": "You"}
+
+
+def build_fixes_rows(fixes, sheets):
+    """Rows for the Suggested fixes tab, from suggest_fixes.py's fixes.json."""
+    H, T = "header", "title"
+    rows = [[("Suggested fixes", H)],
+            [("Changes that would make this model easier to read and safer to use. Nothing has been changed yet.", None)],
+            [("To adopt fixes: pick Yes or No in the Adopt? column, save, upload the file to Claude "
+              "and ask it to apply your suggested fixes. Anything left blank is skipped.", None)], []]
+    by_group = {}
+    for f in fixes:
+        by_group.setdefault(f.get("group", "Other"), []).append(f)
+    first_data = None
+    for gi, (group, lst) in enumerate(by_group.items(), start=1):
+        rows.append([(f"{gi}. {group}", T)])
+        rows.append([("ID", H), ("Adopt?", H), ("Where", H), ("Type", H), ("What's wrong", H),
+                     ("Suggested fix", H), ("Applied by", H), ("Spec (used by the skill)", H)])
+        for f in lst:
+            if first_data is None:
+                first_data = len(rows) + 2
+            where_link = cell_link(f["where"], sheets) or (tab_link(f["where"], sheets))
+            rows.append([(f["id"], None), (f.get("adopt", ""), "hardcoded"), (f["where"], None, None, where_link),
+                         (f["type_label"], None), (f["problem"], None), (f["fix"], None),
+                         (FIX_HOW.get(f["how"], f["how"]), None),
+                         (json.dumps(dict(f["spec"], type=f["type"], how=f["how"], key=f.get("key"))), None)])
+        rows.append([])
+    return rows, first_data
+
+
+def main(src, analysis, out, map_json=None, map_only=False, notes_json=None, fixes_json=None,
+         diagram=True):
     work = Path(tempfile.mkdtemp())
     with zipfile.ZipFile(src) as z:
         order = [i.filename for i in z.infolist()]
         z.extractall(work)
+    already = PK.decoder_tabs(work)
+    if already:
+        shutil.rmtree(work)
+        sys.exit(f"This workbook already has tabs from this skill ({', '.join(already)}). "
+                 "Run fix.py --strip-only on it first, then analyse and map the stripped copy.")
     styles = Styles(work / "xl/styles.xml")
     extra, result = [], {"output": out}
+    a = None
     if not map_only:
         a = json.load(open(analysis))
         missing = [n for n, t in a["tab_types"].items() if t not in TAB]
@@ -780,22 +945,71 @@ def main(src, analysis, out, map_json=None, map_only=False):
         rows = build_log(a, cats, Path(src).name)
         legend_part, result["legend_tab"] = write_legend_sheet(work, styles)
         extra.append(legend_part)
+    sheets = [n for n, *_ in PK.sheet_list(work)]
     if map_json:
         m = json.load(open(map_json))
-        part, result["map_tab"] = write_rows_sheet(work, build_map_rows(m), styles, "Model map",
-                                                   MAP_WIDTHS, position=None if map_only else 1,
-                                                   first=map_only, table_width=MAP_TABLE_WIDTH)
+        pic = None
+        if diagram:
+            try:
+                import diagram as DG
+                png = work / "flow.png"
+                w, h = DG.draw(m, png, a["tab_types"] if a else None)
+                pic = (png, w, h, "Flow of data between tabs: " +
+                       "; ".join(f"{e['from']} feeds {e['to']} ({e['formulas']} formulas)" for e in m["edges"]))
+            except ImportError:
+                result["diagram"] = "skipped: Pillow is not installed"
+        admin = {n for n, t in (a["tab_types"] if a else {}).items() if t == "control"}
+        part, result["map_tab"] = write_rows_sheet(work, build_map_rows(m, sheets, diagram=pic is not None,
+                                                                    admin=admin),
+                                                   styles, "Model map", MAP_WIDTHS,
+                                                   position=None if map_only else 1,
+                                                   first=map_only, table_width=MAP_TABLE_WIDTH, picture=pic)
+        if pic:
+            (work / "flow.png").unlink()
         extra.append(part)
+    if fixes_json:
+        fixes = json.load(open(fixes_json))
+        if fixes:
+            frows, first = build_fixes_rows(fixes, sheets)
+            last = first + len(frows) + 2
+            pos = (2 if map_json else 1) if not map_only else (1 if map_json else 0)
+            part, result["fixes_tab"] = write_rows_sheet(
+                work, frows, styles, "Suggested fixes", FIX_WIDTHS, position=pos,
+                table_width=len(FIX_WIDTHS) - 1, validations=[(f"C{first}:C{last}", "Yes,No")],
+                hidden_cols=(9,), wrap_cols=(6, 7))
+            extra.append(part)
+            result["fixes"] = len(fixes)
     if not map_only:
         log_part, result["log_tab"] = write_log_sheet(work, rows, styles)
         extra.append(log_part)
         result["counts"] = {n: dict(Counter(c.values())) for n, c in cats.items()}
+    if notes_json:
+        notes = json.load(open(notes_json))
+        by_sheet = defaultdict(list)
+        for key, text in notes.items():
+            m_ = REF_SPLIT.match(key)
+            if not m_:
+                continue
+            sheet = (m_.group(1) or m_.group(2)).replace("''", "'")
+            by_sheet[sheet].append((f"{m_.group(3)}{m_.group(4)}", text))
+        result["notes"], result["notes_skipped"] = 0, []
+        for sheet, lst in by_sheet.items():
+            if sheet not in sheets:
+                result["notes_skipped"].append(f"{sheet}: no such tab")
+                continue
+            part = PK.sheet_part(work, sheet)
+            if PK.has_notes(work, part):
+                result["notes_skipped"].append(f"{sheet}: tab already has notes, left alone")
+                continue
+            PK.add_notes(work, part, lst, PK.next_vml_idmap(work))
+            result["notes"] += len(lst)
     styles.save()
+    # write every part now in the package: originals in their first order, then new ones
+    now = sorted(str(p.relative_to(work)).replace("\\", "/") for p in work.rglob("*") if p.is_file())
+    names = [n for n in order if n in now] + [n for n in now if n not in order]
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
-        for n in order + extra:
-            p = work / n
-            if p.is_file():
-                z.write(p, n)
+        for n in names:
+            z.write(work / n, n)
     shutil.rmtree(work)
     print(json.dumps(result, indent=1))
 
@@ -809,9 +1023,14 @@ if __name__ == "__main__":
     ap.add_argument("--map", dest="map_json", help="map.json from map_workbook.py: adds a Model map tab")
     ap.add_argument("--map-only", action="store_true",
                     help="add only the Model map tab (first tab); no repaint, Legend or Change log")
+    ap.add_argument("--notes", dest="notes_json",
+                    help='notes.json: {"Sheet!C7": "plain-English explanation"} added as Excel notes')
+    ap.add_argument("--fixes", dest="fixes_json", help="fixes.json from suggest_fixes.py: adds a Suggested fixes tab")
+    ap.add_argument("--no-diagram", action="store_true", help="leave the flow picture off the Model map")
     ns = ap.parse_args()
     if ns.map_only and not ns.map_json:
         sys.exit("--map-only needs --map <map.json>")
     if not ns.map_only and not ns.analysis:
         sys.exit("analysis.json is required unless --map-only is used")
-    main(ns.src, ns.analysis, ns.out, ns.map_json, ns.map_only)
+    main(ns.src, ns.analysis, ns.out, ns.map_json, ns.map_only, ns.notes_json, ns.fixes_json,
+         not ns.no_diagram)

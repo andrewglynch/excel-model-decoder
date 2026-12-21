@@ -43,6 +43,7 @@ flowchart LR
     classDef output fill:#C1F0C8,stroke:#595959,color:#000
     classDef standalone fill:#FFFFFF,stroke:#595959,color:#000
     classDef divider fill:#A02B93,stroke:#595959,color:#000
+    classDef checks fill:#000000,stroke:#595959,color:#000
     class T0 standalone
     class T1 divider
     class T2 input

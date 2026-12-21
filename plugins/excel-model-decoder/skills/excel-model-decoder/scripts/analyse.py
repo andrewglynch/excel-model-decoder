@@ -181,6 +181,12 @@ def is_link_or_lookup(f, toks):
 
 
 def buried_numbers(toks):
+    return [t.value for t in buried_tokens(toks)]
+
+
+def buried_tokens(toks):
+    """The NUMBER tokens in a formula that are assumptions typed inline (not structural
+    arguments such as ROUND's digits or a lookup's column index)."""
     found, stack = [], []
     for t in toks:
         if t.type == "FUNC" and t.subtype == "OPEN":
@@ -204,7 +210,7 @@ def buried_numbers(toks):
             top = stack[-1] if stack else None
             if top and top[0] and top[1] in STRUCTURAL.get(top[0], ()):
                 continue
-            found.append(t.value)
+            found.append(t)
     return found
 
 
