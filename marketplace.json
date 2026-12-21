@@ -2,7 +2,7 @@
   "name": "excel-model-decoder-marketplace",
   "description": "Understand any Excel workbook someone else built: map it, trace its numbers, flag its risks, colour-code it.",
   "owner": {
-    "name": "YOUR NAME"
+    "name": "Andrew Lynch"
   },
   "plugins": [
     {
