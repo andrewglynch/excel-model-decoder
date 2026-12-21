@@ -1,0 +1,696 @@
+#!/usr/bin/env python3
+"""
+Repaint a COPY of a workbook to the modelling conventions.
+
+Usage:
+    python apply.py <original.xlsx> <analysis.json> <output.xlsx> [--map map.json]
+    python apply.py <original.xlsx> <output.xlsx> --map map.json --map-only
+
+--map adds a black "Model map" tab (from map_workbook.py) after the Legend.
+--map-only adds just the Model map, as the first tab, with no repaint.
+
+Edits only formatting inside the file (styles.xml, cell style indices, tab
+colours, gridlines, horizontal and vertical alignment), adds a black "Legend"
+control tab at the FRONT that
+explains every colour, and a black "Change log" control tab at the end
+listing what was flagged. Formulas,
+values, cached results, external links, images, comments, names and
+everything else are left byte-for-byte as they were.
+
+analysis.json must have "tab_types" filled in for every sheet:
+    input | calculation | output | divider | control
+and may carry "overrides": {"Sheet name!A1": "<category>"}.
+"""
+import copy
+import datetime as dt
+import json
+import re
+import shutil
+import sys
+import tempfile
+import zipfile
+from collections import Counter, defaultdict
+from pathlib import Path
+
+from lxml import etree
+from openpyxl.utils import column_index_from_string, get_column_letter, range_boundaries
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import palette as _P  # noqa: E402
+from legend import COLUMN_WIDTHS as LEGEND_WIDTHS, TITLE as LEGEND_TITLE, legend_layout  # noqa: E402
+
+NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+RNS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+PNS = "http://schemas.openxmlformats.org/package/2006/relationships"
+CTNS = "http://schemas.openxmlformats.org/package/2006/content-types"
+N = "{%s}" % NS
+
+# ---- the conventions -------------------------------------------------------
+FILL, DASHED, TAB, BORDER_COLOUR = _P.FILL, _P.DASHED, _P.TAB, _P.BORDER_COLOUR
+FONT_MODE = {
+    "header": "whitebold", "buried": "white", "inconsistent": "white",
+    "hardcoded": "black", "formula": "black", "link": "black", "output": "black",
+    "final": "black", "note": "black", "blank": "keep",
+}
+LABEL = {
+    "inconsistent": "Inconsistent with surrounding formulas",
+    "buried": "Formula with a hard-coded number inside",
+    "header": "Header / row label",
+    "hardcoded": "Hard-coded value",
+    "formula": "Formula",
+    "link": "Direct link or lookup",
+    "output": "Output picked up elsewhere in the model",
+    "final": "Final output for display",
+    "note": "Note / free text",
+}
+FONT_ORDER = ["b", "i", "strike", "condense", "extend", "outline", "shadow", "u",
+              "vertAlign", "sz", "color", "name", "family", "charset", "scheme"]
+
+
+class Styles:
+    def __init__(self, path):
+        self.path = path
+        self.tree = etree.parse(str(path))
+        r = self.tree.getroot()
+        self.fonts = r.find(N + "fonts")
+        self.fills = r.find(N + "fills")
+        self.borders = r.find(N + "borders")
+        self.xfs = r.find(N + "cellXfs")
+        self.font_cache, self.fill_cache, self.border_cache, self.xf_cache = {}, {}, {}, {}
+
+    def _add(self, parent, el):
+        parent.append(el)
+        parent.set("count", str(len(parent)))
+        return len(parent) - 1
+
+    def font(self, base_id, mode):
+        if mode == "keep":
+            return base_id
+        key = (base_id, mode)
+        if key in self.font_cache:
+            return self.font_cache[key]
+        src = self.fonts[base_id] if base_id < len(self.fonts) else self.fonts[0]
+        parts = {etree.QName(c).localname: c for c in src}
+        new = etree.Element(N + "font")
+        colour = "FFFFFFFF" if mode in ("white", "whitebold") else "FF000000"
+        parts["color"] = etree.Element(N + "color", rgb=colour)
+        if mode == "whitebold":
+            parts["b"] = etree.Element(N + "b")
+        for name in FONT_ORDER:
+            if name in parts:
+                new.append(copy.deepcopy(parts[name]) if parts[name].getparent() is not None else parts[name])
+        self.font_cache[key] = self._add(self.fonts, new)
+        return self.font_cache[key]
+
+    def fill(self, hexcode):
+        if hexcode is None:
+            return 0
+        if hexcode in self.fill_cache:
+            return self.fill_cache[hexcode]
+        f = etree.Element(N + "fill")
+        p = etree.SubElement(f, N + "patternFill", patternType="solid")
+        etree.SubElement(p, N + "fgColor", rgb="FF" + hexcode)
+        etree.SubElement(p, N + "bgColor", indexed="64")
+        self.fill_cache[hexcode] = self._add(self.fills, f)
+        return self.fill_cache[hexcode]
+
+    def border(self, dashed):
+        if dashed in self.border_cache:
+            return self.border_cache[dashed]
+        b = etree.Element(N + "border")
+        for side in ("left", "right", "top", "bottom"):
+            s = etree.SubElement(b, N + side)
+            if dashed:
+                s.set("style", "dashed")
+                etree.SubElement(s, N + "color", rgb="FF" + BORDER_COLOUR)
+        etree.SubElement(b, N + "diagonal")
+        self.border_cache[dashed] = self._add(self.borders, b)
+        return self.border_cache[dashed]
+
+    def xf(self, base_xf, cat):
+        key = (base_xf, cat)
+        if key in self.xf_cache:
+            return self.xf_cache[key]
+        src = self.xfs[base_xf] if base_xf < len(self.xfs) else self.xfs[0]
+        new = copy.deepcopy(src)
+        new.set("fontId", str(self.font(int(src.get("fontId", "0")), FONT_MODE[cat])))
+        new.set("fillId", str(self.fill(FILL[cat])))
+        new.set("borderId", str(self.border(cat in DASHED)))
+        for a in ("applyFont", "applyFill", "applyBorder"):
+            new.set(a, "1")
+        self.xf_cache[key] = self._add(self.xfs, new)
+        return self.xf_cache[key]
+
+    def tab_swatch(self, hexcode, white):
+        """xf for a plain cell filled with a tab colour (used on the Legend)."""
+        key = ("tab", hexcode, white)
+        if key in self.xf_cache:
+            return self.xf_cache[key]
+        new = copy.deepcopy(self.xfs[0])
+        new.set("fontId", str(self.font(int(self.xfs[0].get("fontId", "0")), "white" if white else "black")))
+        new.set("fillId", str(self.fill(hexcode)))
+        new.set("borderId", str(self.border(False)))
+        for a in ("applyFont", "applyFill", "applyBorder"):
+            new.set(a, "1")
+        self.xf_cache[key] = self._add(self.xfs, new)
+        return self.xf_cache[key]
+
+    def aligned(self, xf_id, horizontal):
+        """Copy of an xf with horizontal alignment set (None = leave as is) and vertical centre.
+
+        Wrap text, indent and rotation already on the cell are kept.
+        """
+        key = ("align", xf_id, horizontal)
+        if key in self.xf_cache:
+            return self.xf_cache[key]
+        new = copy.deepcopy(self.xfs[xf_id])
+        old = new.find(N + "alignment")
+        keep = {}
+        if old is not None:
+            keep = {k: v for k, v in old.attrib.items() if k not in ("horizontal", "vertical")}
+            if horizontal is None and old.get("horizontal"):
+                keep["horizontal"] = old.get("horizontal")
+            if horizontal != "left":
+                keep.pop("indent", None)
+            new.remove(old)
+        al = etree.Element(N + "alignment", vertical="center")
+        if horizontal:
+            al.set("horizontal", horizontal)
+        for k, v in keep.items():
+            al.set(k, v)
+        prot = new.find(N + "protection")
+        if prot is not None:
+            prot.addprevious(al)
+        else:
+            new.append(al)
+        new.set("applyAlignment", "1")
+        self.xf_cache[key] = self._add(self.xfs, new)
+        return self.xf_cache[key]
+
+    def save(self):
+        self.tree.write(str(self.path), xml_declaration=True, encoding="UTF-8", standalone=True)
+
+
+def sheet_paths(root):
+    wb = etree.parse(str(root / "xl/workbook.xml"))
+    rels = etree.parse(str(root / "xl/_rels/workbook.xml.rels"))
+    rmap = {r.get("Id"): r.get("Target") for r in rels.getroot()}
+    out = {}
+    for s in wb.getroot().find(N + "sheets"):
+        t = rmap[s.get("{%s}id" % RNS)]
+        t = t.lstrip("/")
+        out[s.get("name")] = root / (t if t.startswith("xl/") else "xl/" + t)
+    return out
+
+
+def contains(boxes, r, c):
+    return any(b[0] <= r <= b[2] and b[1] <= c <= b[3] for b in boxes)
+
+
+def finalise_categories(a):
+    """Apply tab-type-dependent rules and overrides; returns {sheet: {coord: cat}}."""
+    cats = {}
+    for name, s in a["sheets"].items():
+        ttype = a["tab_types"][name]
+        boxes = a["ref_boxes"].get(name, [])
+        m = {}
+        for coord, d in s["cells"].items():
+            cat = d["cat"]
+            if cat in ("formula", "link") and d.get("output_candidate") == "strong" \
+                    and a.get("apply_strong_outputs", True):
+                cat = "output"
+            elif cat in ("formula", "link") and ttype == "output":
+                col, row = re.match(r"([A-Z]+)(\d+)", coord).groups()
+                if not contains(boxes, int(row), column_index_from_string(col)):
+                    cat = "final"
+            m[coord] = cat
+        cats[name] = m
+    for key, cat in a.get("overrides", {}).items():
+        sheet, coord = key.rsplit("!", 1)
+        cats[sheet][coord.replace("$", "")] = cat
+    return cats
+
+
+def repaint_sheet(path, cats, styles, merged, tab_hex):
+    tree = etree.parse(str(path))
+    root = tree.getroot()
+    # merged areas inherit the anchor's category
+    for rng in merged:
+        c1, r1, c2, r2 = range_boundaries(rng)
+        anchor = f"{get_column_letter(c1)}{r1}"
+        if anchor in cats:
+            for r in range(r1, r2 + 1):
+                for c in range(c1, c2 + 1):
+                    cats.setdefault(f"{get_column_letter(c)}{r}", cats[anchor])
+    sd = root.find(N + "sheetData")
+    merged_cells = set()
+    for rng in merged:
+        c1, r1, c2, r2 = range_boundaries(rng)
+        merged_cells |= {(r, c) for r in range(r1, r2 + 1) for c in range(c1, c2 + 1)}
+    # what each populated cell holds: "num" (numbers, dates) or "text" (text, booleans, errors)
+    kind, cat_at = {}, {}
+    for row in sd:
+        for c in row:
+            if c.find(N + "v") is None and c.find(N + "is") is None and c.find(N + "f") is None:
+                continue
+            col, rr = re.match(r"([A-Z]+)(\d+)", c.get("r")).groups()
+            key = (int(rr), column_index_from_string(col))
+            kind[key] = "num" if c.get("t") in (None, "n", "d") else "text"
+            cat_at[key] = cats.get(c.get("r"), "blank")
+
+    def horizontal(key):
+        """Text left, numbers right; a header follows the data beneath it (row labels stay left)."""
+        if key in merged_cells:
+            return None                      # leave merged titles as they are
+        if cat_at[key] != "header":
+            return "right" if kind[key] == "num" else "left"
+        r, c = key
+        for rr in range(r + 1, r + 6):       # first non-header cell below, within a few rows
+            if (rr, c) in cat_at and cat_at[(rr, c)] not in ("header", "blank", "note"):
+                return "right" if kind[(rr, c)] == "num" else "left"
+        return "left"
+
+    for row in sd:
+        if row.get("s") is not None:
+            row.set("s", str(styles.xf(int(row.get("s")), "blank")))
+        for c in row:
+            cat = cats.get(c.get("r"), "blank")
+            xf = styles.xf(int(c.get("s", "0")), cat)
+            col, rr = re.match(r"([A-Z]+)(\d+)", c.get("r")).groups()
+            key = (int(rr), column_index_from_string(col))
+            if key in kind and cat != "blank":
+                xf = styles.aligned(xf, horizontal(key))
+            c.set("s", str(xf))
+    cols = root.find(N + "cols")
+    if cols is not None:
+        for col in cols:
+            if col.get("style") is not None:
+                col.set("style", str(styles.xf(int(col.get("style")), "blank")))
+    # tab colour
+    pr = root.find(N + "sheetPr")
+    if pr is None:
+        pr = etree.Element(N + "sheetPr")
+        root.insert(0, pr)
+    old = pr.find(N + "tabColor")
+    if old is not None:
+        pr.remove(old)
+    if tab_hex:
+        pr.insert(0, etree.Element(N + "tabColor", rgb="FF" + tab_hex))
+    # gridlines off
+    for sv in root.iter(N + "sheetView"):
+        sv.set("showGridLines", "0")
+    tree.write(str(path), xml_declaration=True, encoding="UTF-8", standalone=True)
+
+
+def compress(coords):
+    """Collapse a list of A1 coords into short range text."""
+    pts = sorted((column_index_from_string(re.match(r"[A-Z]+", c).group()),
+                  int(re.search(r"\d+", c).group())) for c in coords)
+    by_col = defaultdict(list)
+    for col, row in pts:
+        by_col[col].append(row)
+    runs = []
+    for col, rows in by_col.items():
+        start = prev = rows[0]
+        for r in rows[1:] + [None]:
+            if r is not None and r == prev + 1:
+                prev = r
+                continue
+            runs.append((start, col, prev, col))
+            if r is not None:
+                start = prev = r
+    # merge horizontally adjacent runs with the same rows
+    runs.sort(key=lambda x: (x[0], x[2], x[1]))
+    merged = []
+    for r in runs:
+        if merged and merged[-1][0] == r[0] and merged[-1][2] == r[2] and merged[-1][3] + 1 == r[1]:
+            merged[-1] = (r[0], merged[-1][1], r[2], r[3])
+        else:
+            merged.append(r)
+    txt = []
+    for r1, c1, r2, c2 in merged:
+        a = f"{get_column_letter(c1)}{r1}"
+        b = f"{get_column_letter(c2)}{r2}"
+        txt.append(a if a == b else f"{a}:{b}")
+    return ", ".join(txt[:8]) + (f" (+{len(txt) - 8} more)" if len(txt) > 8 else "")
+
+
+def build_log(a, cats, source_name):
+    """Return list of rows; each row is a list of (value, category_or_None)."""
+    rows = []
+    H = "header"
+    today = dt.date.today().strftime("%d %B %Y")
+    rows.append([("Model conventions change log", H)])
+    rows.append([(f"Source file: {source_name}", None)])
+    rows.append([(f"Run on: {today}. Applied to a copy; the original file is unchanged.", None)])
+    rows.append([])
+    rows.append([(f"What each colour means: see the {LEGEND_TITLE} tab at the front of the workbook.", None)])
+    rows.append([])
+    rows.append([("Tab", H), ("Visibility", H), ("Tab type", H), ("Cells repainted", H)])
+    for name in a["sheet_order"]:
+        s = a["sheets"][name]
+        rows.append([(name, None), (s["state"], None), (a["tab_types"][name], None),
+                     (len(s["cells"]), None)])
+    rows.append([])
+
+    # inconsistent
+    rows.append([("Inconsistent formulas (dark red)", H), ("Cell", H), ("Formula or value", H), ("Why flagged", H)])
+    for name in a["sheet_order"]:
+        items = [(c, d) for c, d in a["sheets"][name]["cells"].items() if cats[name].get(c) == "inconsistent"]
+        # group rows of identical-shape flags (e.g. a whole row pointing at the wrong place)
+        bucket = defaultdict(list)
+        for c, d in items:
+            bucket[(d.get("shape", ""), d.get("why", "")[:12])].append((c, d))
+        for (_, _), lst in bucket.items():
+            c0, d0 = lst[0]
+            rows.append([(name, None), (compress([c for c, _ in lst]), None),
+                         (str(d0.get("f", "")), None), (d0.get("why", ""), None)])
+    rows.append([])
+
+    # buried
+    rows.append([("Hard-coded numbers inside formulas (pink)", H), ("Cells", H), ("Example formula", H), ("Numbers found", H)])
+    for name in a["sheet_order"]:
+        bucket = defaultdict(list)
+        for c, d in a["sheets"][name]["cells"].items():
+            if cats[name].get(c) == "buried":
+                bucket[(d.get("shape", c), tuple(d.get("nums", [])))].append((c, d))
+        for (_, nums), lst in bucket.items():
+            rows.append([(name, None), (compress([c for c, _ in lst]), None),
+                         (lst[0][1].get("f", ""), None), (", ".join(nums), None)])
+    rows.append([])
+
+    # outputs
+    rows.append([("Outputs coloured green", H), ("Cells", H), ("Basis", H)])
+    for name in a["sheet_order"]:
+        lst = [c for c, k in cats[name].items() if k == "output"]
+        if lst:
+            rows.append([(name, None), (compress(lst), None),
+                         ("Total-type formula at the edge of a block, picked up by another tab", None)])
+    rows.append([])
+    rows.append([("Possible outputs (left orange or grey)", H), ("Cells", H)])
+    rows.append([("Promote to green any that are genuine results of the tab.", None)])
+    for name in a["sheet_order"]:
+        lst = [c for c, d in a["sheets"][name]["cells"].items()
+               if d.get("output_candidate") == "weak" and cats[name].get(c) in ("formula", "link")]
+        if lst:
+            rows.append([(name, None), (compress(lst), None)])
+    rows.append([])
+
+    rows.append([("Things to know", H)])
+    hidden = [n for n in a["sheet_order"] if a["sheets"][n]["state"] != "visible"]
+    if hidden:
+        rows.append([("Hidden tabs were repainted too: " + ", ".join(hidden), None)])
+    cf = [f"{n} ({a['sheets'][n]['conditional_formats']})" for n in a["sheet_order"]
+          if a["sheets"][n]["conditional_formats"]]
+    if cf:
+        rows.append([("Conditional formatting was left in place and may override fills on: " + ", ".join(cf), None)])
+    if a.get("has_external_links"):
+        rows.append([("The workbook links to other files. Links were left untouched; formulas using them are classified like any other.", None)])
+    rows.append([("Alignment was set to the conventions (text left, numbers right, vertical centre). Nothing was moved: content still starts where it did.", None)])
+    rows.append([("Links with a sign flip (=-A1) and lookups wrapped in IFERROR are treated as links (grey).", None)])
+    rows.append([("The inconsistency check compares formula shape with neighbours. It will not catch a formula with the right shape pointing at the wrong row.", None)])
+    rows.append([("This is an automated first pass. Check the flagged cells before relying on the result.", None)])
+    return rows
+
+
+def write_log_sheet(root, rows, styles):
+    return write_rows_sheet(root, rows, styles, "Change log", [2.5, 48, 34, 60, 50])
+
+
+def write_rows_sheet(root, rows, styles, title, widths, position=None, first=False):
+    """A black control tab built from rows of (value, category_or_None), starting in B2."""
+    base = 0
+    sid = {k: styles.xf(base, k) for k in FILL if k != "blank"}
+    plain = styles.xf(base, "note")
+    ws = etree.Element(N + "worksheet", nsmap={None: NS, "r": RNS})
+    pr = etree.SubElement(ws, N + "sheetPr")
+    etree.SubElement(pr, N + "tabColor", rgb="FF" + TAB["control"])
+    svs = etree.SubElement(ws, N + "sheetViews")
+    sv = etree.SubElement(svs, N + "sheetView", showGridLines="0", workbookViewId="0")
+    if first:
+        sv.set("tabSelected", "1")
+    etree.SubElement(ws, N + "sheetFormatPr", defaultRowHeight="15")
+    cols = etree.SubElement(ws, N + "cols")
+    # column A stays empty and narrow: the log starts in B2 like every other tab
+    for i, w in enumerate(widths, start=1):
+        etree.SubElement(cols, N + "col", min=str(i), max=str(i), width=str(w), customWidth="1")
+    sd = etree.SubElement(ws, N + "sheetData")
+
+    def is_num(v):
+        return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+    for ri, row in enumerate(rows, start=2):
+        r = etree.SubElement(sd, N + "row", r=str(ri))
+        nxt = rows[ri - 1] if ri - 1 < len(rows) else []
+        for ci, (val, cat) in enumerate(row, start=2):
+            ref = f"{get_column_letter(ci)}{ri}"
+            if cat == "header":
+                below = nxt[ci - 2][0] if ci - 2 < len(nxt) else None
+                h = "right" if is_num(below) else "left"   # column header follows its data
+            else:
+                h = "right" if is_num(val) else "left"
+            s = str(styles.aligned(sid[cat] if cat else plain, h))
+            if isinstance(val, (int, float)):
+                c = etree.SubElement(r, N + "c", r=ref, s=s)
+                etree.SubElement(c, N + "v").text = str(val)
+            else:
+                c = etree.SubElement(r, N + "c", r=ref, s=s, t="inlineStr")
+                is_ = etree.SubElement(c, N + "is")
+                t = etree.SubElement(is_, N + "t")
+                t.text = str(val)
+                t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+    etree.SubElement(ws, N + "pageMargins", left="0.7", right="0.7", top="0.75",
+                     bottom="0.75", header="0.3", footer="0.3")
+
+    return register_sheet(root, ws, title, first=first, position=position)
+
+
+def register_sheet(root, ws, base_name, first=False, position=None):
+    """Write a worksheet part and register it in the package.
+
+    first=True puts the tab at the front of the workbook and makes it the tab
+    that opens. Because tab-specific things in workbook.xml point at tabs by
+    POSITION (localSheetId on defined names such as print areas and local
+    named ranges, activeTab and firstSheet on the window), those positions are
+    shifted by one so nothing ends up pointing at the wrong tab.
+    """
+    wdir = root / "xl/worksheets"
+    n = 1
+    while (wdir / f"sheet{n}.xml").exists():
+        n += 1
+    part = wdir / f"sheet{n}.xml"
+    etree.ElementTree(ws).write(str(part), xml_declaration=True, encoding="UTF-8", standalone=True)
+
+    rels_p = root / "xl/_rels/workbook.xml.rels"
+    rels = etree.parse(str(rels_p))
+    ids = {r.get("Id") for r in rels.getroot()}
+    k = 1
+    while f"rId{k}" in ids:
+        k += 1
+    rid = f"rId{k}"
+    etree.SubElement(rels.getroot(), "{%s}Relationship" % PNS, Id=rid,
+                     Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet",
+                     Target=f"worksheets/sheet{n}.xml")
+    rels.write(str(rels_p), xml_declaration=True, encoding="UTF-8", standalone=True)
+
+    wb_p = root / "xl/workbook.xml"
+    wb = etree.parse(str(wb_p))
+    wroot = wb.getroot()
+    sheets = wroot.find(N + "sheets")
+    names = {sh.get("name") for sh in sheets}
+    name, i = base_name, 2
+    while name in names:
+        name, i = f"{base_name} {i}", i + 1
+    max_id = max(int(sh.get("sheetId")) for sh in sheets)
+    el = etree.Element(N + "sheet", name=name, sheetId=str(max_id + 1))
+    el.set("{%s}id" % RNS, rid)
+    if first:
+        sheets.insert(0, el)
+        dn = wroot.find(N + "definedNames")
+        if dn is not None:
+            for d in dn:
+                if d.get("localSheetId") is not None:
+                    d.set("localSheetId", str(int(d.get("localSheetId")) + 1))
+        bv = wroot.find(N + "bookViews")
+        if bv is not None:
+            for wv in bv:
+                wv.set("activeTab", "0")
+                wv.set("firstSheet", "0")
+        # only the new tab may be selected, or Excel opens with tabs grouped
+        for p in sheet_paths(root).values():
+            if p.exists() and p != part:
+                t = etree.parse(str(p))
+                changed = False
+                for sv in t.getroot().iter(N + "sheetView"):
+                    if sv.get("tabSelected") is not None:
+                        del sv.attrib["tabSelected"]
+                        changed = True
+                if changed:
+                    t.write(str(p), xml_declaration=True, encoding="UTF-8", standalone=True)
+    elif position is not None and position < len(sheets):
+        sheets.insert(position, el)
+        dn = wroot.find(N + "definedNames")
+        if dn is not None:
+            for d in dn:
+                if d.get("localSheetId") is not None and int(d.get("localSheetId")) >= position:
+                    d.set("localSheetId", str(int(d.get("localSheetId")) + 1))
+        bv = wroot.find(N + "bookViews")
+        if bv is not None:
+            for wv in bv:
+                for att in ("activeTab", "firstSheet"):
+                    if wv.get(att) is not None and int(wv.get(att)) >= position:
+                        wv.set(att, str(int(wv.get(att)) + 1))
+    else:
+        sheets.append(el)
+    wb.write(str(wb_p), xml_declaration=True, encoding="UTF-8", standalone=True)
+
+    ct_p = root / "[Content_Types].xml"
+    ct = etree.parse(str(ct_p))
+    etree.SubElement(ct.getroot(), "{%s}Override" % CTNS, PartName=f"/xl/worksheets/sheet{n}.xml",
+                     ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml")
+    ct.write(str(ct_p), xml_declaration=True, encoding="UTF-8", standalone=True)
+    return f"xl/worksheets/sheet{n}.xml", name
+
+
+def write_legend_sheet(root, styles):
+    """Build the Legend tab (starts in B2, gridlines off, black tab) at the front."""
+    right_cats = {"hardcoded", "formula", "link", "output", "final", "buried", "inconsistent"}
+    plain = styles.aligned(styles.xf(0, "note"), "left")
+    ws = etree.Element(N + "worksheet", nsmap={None: NS, "r": RNS})
+    pr = etree.SubElement(ws, N + "sheetPr")
+    etree.SubElement(pr, N + "tabColor", rgb="FF" + TAB["control"])
+    etree.SubElement(pr, N + "pageSetUpPr", fitToPage="1")
+    svs = etree.SubElement(ws, N + "sheetViews")
+    etree.SubElement(svs, N + "sheetView", showGridLines="0", tabSelected="1", workbookViewId="0")
+    etree.SubElement(ws, N + "sheetFormatPr", defaultRowHeight="15")
+    cols = etree.SubElement(ws, N + "cols")
+    for letter, w in LEGEND_WIDTHS.items():
+        i = column_index_from_string(letter)
+        etree.SubElement(cols, N + "col", min=str(i), max=str(i), width=str(w), customWidth="1")
+    sd = etree.SubElement(ws, N + "sheetData")
+    for rnum, cells in legend_layout():
+        r = etree.SubElement(sd, N + "row", r=str(rnum))
+        for letter, text, style in cells:
+            if style is None:
+                s = plain
+            elif isinstance(style, tuple):
+                s = styles.aligned(styles.tab_swatch(style[1], style[2]), "left")
+            else:
+                s = styles.aligned(styles.xf(0, style), "right" if style in right_cats else "left")
+            c = etree.SubElement(r, N + "c", r=f"{letter}{rnum}", s=str(s))
+            if text != "":
+                c.set("t", "inlineStr")
+                t = etree.SubElement(etree.SubElement(c, N + "is"), N + "t")
+                t.text = text
+                t.set("{http://www.w3.org/XML/1998/namespace}space", "preserve")
+    etree.SubElement(ws, N + "pageMargins", left="0.7", right="0.7", top="0.75",
+                     bottom="0.75", header="0.3", footer="0.3")
+    etree.SubElement(ws, N + "pageSetup", orientation="landscape", fitToWidth="1", fitToHeight="0")
+    return register_sheet(root, ws, LEGEND_TITLE, first=True)
+
+
+def _v(d, key):
+    """Prefer the raw number (so it right-aligns and stays a number), else the text.
+    Numbers are rounded so the map reads cleanly: 2 decimals, or 4 significant
+    figures for small values such as rates."""
+    v = d.get("raw")
+    if v is None:
+        return d[key]
+    if isinstance(v, float):
+        return round(v, 2) if abs(v) >= 1 else float(f"{v:.4g}")
+    return v
+
+
+def build_map_rows(m):
+    """Rows for the Model map tab, from map_workbook.py's map.json."""
+    H = "header"
+    rows = [[("Model map", H)],
+            [(f"How {m['file']} fits together. Generated {dt.date.today().strftime('%d %B %Y')}; "
+              "roles and labels are inferred, so check them.", None)], []]
+    rows.append([("Tab, in the order data flows", H), ("Step", H), ("Role", H), ("Reads from", H), ("Feeds", H),
+                 ("What it holds", H)])
+    for t in sorted(m["tabs"], key=lambda t: t["layer"]):
+        name = t["name"] + (" (hidden)" if t["state"] != "visible" else "")
+        what = t["title"] or "; ".join(t["row_labels"][:4])
+        rows.append([(name, None), (t["layer"] + 1, None), (t["role"], None),
+                     (", ".join(t["reads_from"]) or "-", None), (", ".join(t["feeds"]) or "-", None), (what, None)])
+    rows.append([])
+    rows.append([("Key inputs: change these to change the model", H), ("Cell", H), ("Value", H),
+                 ("Formulas using it", H), ("Other tabs using it", H)])
+    for d in m["key_inputs"][:25]:
+        rows.append([(d["label"] or "-", None), (d["cell"], None), (_v(d, "value"), None),
+                     (d["used_by"], None), (", ".join(d["other_tabs"]) or "-", None)])
+    if m["switches"]:
+        rows.append([])
+        rows.append([("Switches and dropdowns", H), ("Cells", H), ("Current", H), ("Options", H)])
+        for d in m["switches"]:
+            rows.append([(d["label"] or "-", None), (d["cells"], None), (d["current"], None), (d["options"], None)])
+    rows.append([])
+    rows.append([("Results", H), ("Cells", H), ("Latest value", H), ("Used by", H)])
+    for d in m["outputs_picked_up"][:20]:
+        rows.append([(d["label"] or "-", None), (d["cell"], None), (_v(d, "value"), None), (", ".join(d["read_by"]), None)])
+    for d in [e for e in m["end_results"] if e["headline"]][:20]:
+        rows.append([(d["label"] or "-", None), (d["cells"], None), (_v(d, "last_value"), None), ("final result", None)])
+    rows.append([])
+    rows.append([("Things to watch", H)])
+    for r in m["risks"] or [{"what": "Nothing obvious", "detail": "No structural red flags found."}]:
+        rows.append([(f"{r['what']}: {r['detail']}", None)])
+    return rows
+
+
+def main(src, analysis, out, map_json=None, map_only=False):
+    work = Path(tempfile.mkdtemp())
+    with zipfile.ZipFile(src) as z:
+        order = [i.filename for i in z.infolist()]
+        z.extractall(work)
+    styles = Styles(work / "xl/styles.xml")
+    extra, result = [], {"output": out}
+    if not map_only:
+        a = json.load(open(analysis))
+        missing = [n for n, t in a["tab_types"].items() if t not in TAB]
+        if missing:
+            sys.exit(f"Set tab_types for: {missing}")
+        a["has_external_links"] = any(n.startswith("xl/externalLinks/") for n in order)
+        cats = finalise_categories(a)
+        paths = sheet_paths(work)
+        for name in a["sheet_order"]:
+            repaint_sheet(paths[name], cats[name], styles, a["sheets"][name]["merged"],
+                          TAB[a["tab_types"][name]])
+        rows = build_log(a, cats, Path(src).name)
+        legend_part, result["legend_tab"] = write_legend_sheet(work, styles)
+        extra.append(legend_part)
+    if map_json:
+        m = json.load(open(map_json))
+        part, result["map_tab"] = write_rows_sheet(work, build_map_rows(m), styles, "Model map",
+                                                   [2.5, 44, 30, 22, 30, 30, 60],
+                                                   position=None if map_only else 1, first=map_only)
+        extra.append(part)
+    if not map_only:
+        log_part, result["log_tab"] = write_log_sheet(work, rows, styles)
+        extra.append(log_part)
+        result["counts"] = {n: dict(Counter(c.values())) for n, c in cats.items()}
+    styles.save()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        for n in order + extra:
+            p = work / n
+            if p.is_file():
+                z.write(p, n)
+    shutil.rmtree(work)
+    print(json.dumps(result, indent=1))
+
+
+if __name__ == "__main__":
+    import argparse
+    ap = argparse.ArgumentParser(description="Repaint a copy of a workbook to the conventions.")
+    ap.add_argument("src")
+    ap.add_argument("analysis", nargs="?", help="analysis.json from analyse.py (not needed with --map-only)")
+    ap.add_argument("out")
+    ap.add_argument("--map", dest="map_json", help="map.json from map_workbook.py: adds a Model map tab")
+    ap.add_argument("--map-only", action="store_true",
+                    help="add only the Model map tab (first tab); no repaint, Legend or Change log")
+    ns = ap.parse_args()
+    if ns.map_only and not ns.map_json:
+        sys.exit("--map-only needs --map <map.json>")
+    if not ns.map_only and not ns.analysis:
+        sys.exit("analysis.json is required unless --map-only is used")
+    main(ns.src, ns.analysis, ns.out, ns.map_json, ns.map_only)
