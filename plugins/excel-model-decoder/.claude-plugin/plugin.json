@@ -1,0 +1,12 @@
+{
+  "name": "excel-model-decoder",
+  "version": "1.0.0",
+  "description": "Pick up an inherited Excel workbook and understand it fast: tab flow map, key inputs and outputs, number tracing, risk flags, and a colour-coded copy with a Legend and Model map tab.",
+  "author": {
+    "name": "Andrew Lynch"
+  },
+  "homepage": "https://github.com/andrewglynch/excel-model-decoder",
+  "repository": "https://github.com/andrewglynch/excel-model-decoder",
+  "license": "MIT",
+  "keywords": ["excel", "xlsx", "financial-model", "audit", "finance"]
+}
