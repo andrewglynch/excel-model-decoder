@@ -31,7 +31,7 @@ Everything below comes from the test model in [`examples/`](examples), run throu
 
 **A map you can click through.** The Model map starts with three lines saying what the model does, where to change it and where the answer is. Then comes a map of the tabs, built from real Excel shapes: one box per tab in its tab colour, in columns by step. Click a box to jump to that tab; hover to see what it reads and feeds. Files the model links to sit in a dashed column on the left, hidden tabs are dashed, and tabs nothing reads sit underneath. Thicker lines mean more formulas. Every cell reference in the tables below is a link too.
 
-![Flow map on a larger test model: an external file feeding Costs, four input tabs feeding Payroll and Recovery, a hidden Old tab, and the P&L at the end](docs/images/flow-map.png)
+![Start here and the flow map on a larger test model: another file feeding Costs, four input tabs feeding Payroll, Recovery and the P&L, and Cover, a hidden Old tab and a checks area in a row underneath as not part of the flow](docs/images/flow-map.png)
 
 *The top of the Model map on the larger test model in [`examples/`](examples). The dashed box on the left is another file: Costs reads that file's copy of Payroll instead of this file's own Payroll tab, a classic copy-between-files mistake. The hidden "Old" tab feeds nothing, so it sits with the tabs outside the flow.*
 
@@ -57,7 +57,9 @@ Claude writes the Start here lines, a one-line description of each tab, and the 
 
 The decoded copy includes a **Suggested fixes** tab with the ten fixes that would help most, ranked: what's wrong, what the fix is, and whether it's applied automatically, by Claude by hand, or needs you. Each row has an **Adopt?** dropdown, coloured blue like every other input. If there are more than ten, the tab says so and Claude will show you the full list if you ask.
 
-![The Suggested fixes tab: numbers to move out of formulas, a rogue formula, a hidden tab, three checks to add and an INDIRECT to replace, each with an Adopt? dropdown](docs/images/suggested-fixes.png)
+![The Suggested fixes tab as one ranked table: a rogue formula, a 10% typed into twelve formulas, three checks to add, an INDIRECT to replace, a hidden tab and the months-in-a-year constant, each with an Adopt? dropdown](docs/images/suggested-fixes.png)
+
+*Ranked by how much each fix helps. Calendar constants such as the `12` in months-in-a-year come last as one low-priority fix: usually right, but worth a labelled cell if someone might change them.*
 
 Pick Yes or No, save, upload the file again and say "apply my suggested fixes". Claude then:
 
@@ -74,7 +76,7 @@ The edits are made directly in the file, so your charts, images and notes surviv
 
 ![After the fixes: the two numbers now sit as labelled inputs on the Inputs tab, a new Checks tab shows all checks passing, and the calculation tab has no pink or dark red left](docs/images/fixes-applied.png)
 
-*After adopting the fixes on the test model. Removing the rogue `+500` takes revenue down by exactly 500 and profit after tax to (28,701); every check passes.*
+*After adopting every fix except the INDIRECT on the test model. Removing the rogue `+500` takes revenue down by exactly 500 (766,870 to 766,370) and profit after tax from (28,363) to (28,701); every check passes.*
 
 ## What you get
 
@@ -88,9 +90,12 @@ The edits are made directly in the file, so your charts, images and notes surviv
 
 ![The Model map tab: Start here, the flow map, switches, key inputs, headline results, things to watch and every tab](docs/images/model-map.png)
 
-*The Model map shows values in the model's own number formats: the tax rate as 25%, money with thousands separators, losses in brackets.*
+*The Model map on the Widget test model. The Start here lines, tab descriptions, key inputs and headline results are Claude's picks; values show in the model's own number formats: the tax rate as 25%, money with thousands separators, losses in brackets.*
 
-See [`examples/`](examples) for the Widget test model at every stage (the original, the decoded copy, the decoded copy with fixes picked, and the decoded copy after the fixes were applied, plus the full map Claude produced), and a larger headcount-and-P&L test model, decoded, that recreates problems found in real models.
+See [`examples/`](examples) for:
+
+- **The Widget test model at every stage:** the original, the decoded copy, the decoded copy with fixes picked (all Yes except the INDIRECT), the decoded copy after the fixes were applied, and the full map Claude produced.
+- **A larger headcount-and-P&L test model**, original and decoded, that recreates problems found in real models: a tab reading another file's copy of itself (`Old Forecast.xlsx`), a hidden tab nothing reads, the same assumption typed into formulas on parallel tabs, and pictures switched off.
 
 ## Install
 
@@ -145,10 +150,11 @@ Every repainted workbook opens on this Legend tab:
 
 ## Limits worth knowing
 
-- It reads formulas, not intentions. Tab roles, labels and "headline" results are inferred from layout and wording, so check them.
+- It reads formulas, not intentions. Tab roles and labels are inferred from layout and wording, and Claude picks the key inputs and headline results, so check them.
 - INDIRECT and OFFSET build references at run time, so they are flagged rather than followed.
 - VBA, Power Query, the Data Model and data held in linked external files are not analysed (their presence is flagged).
 - Values come from the results saved in the file. If it was saved in manual calculation mode, they may be out of date.
+- After fixes, LibreOffice refreshes the numbers but can't calculate newer functions such as XLOOKUP and LET in older versions. Those cells keep Excel's last result, and any check that reads them says "Recalculate in Excel" until you open the file in Excel.
 - Suggested fixes are suggestions. A formula that differs from its neighbours may be a deliberate override or one-off adjustment: say No to that fix and give it its own labelled row instead.
 - Open the decoded copy in desktop Excel. Previews in other apps may not show the map's shapes or links properly.
 
